@@ -1,4 +1,4 @@
-"""Build a DOI → author → institution Lighthouse vertical slice from FLoRA.
+"""Build a DOI → author → institution Lighthouse slice from FLoRA and FReD.
 
 This command is deliberately independent of the legacy Excel importer.  It
 preserves the authoritative FLoRA relationship IDs, enriches DOI works through
@@ -25,6 +25,7 @@ from lighthouse_data import (
 
 
 FLORA_URL = "https://raw.githubusercontent.com/forrtproject/flora-validation/main/output/flora.csv"
+FRED_URL = "https://zenodo.org/api/records/24475962/files/fred.csv/content"
 OPENALEX_URL = "https://api.openalex.org/works"
 
 
@@ -41,7 +42,7 @@ def fetch_bytes(url: str) -> bytes:
         return response.read()
 
 
-def load_flora(source: str, cache: Path, refresh: bool) -> list[dict[str, str]]:
+def load_csv(source: str, cache: Path, refresh: bool) -> list[dict[str, str]]:
     if source.startswith(("http://", "https://")):
         if refresh or not cache.exists():
             cache.parent.mkdir(parents=True, exist_ok=True)
@@ -51,6 +52,9 @@ def load_flora(source: str, cache: Path, refresh: bool) -> list[dict[str, str]]:
         raw = Path(source).read_bytes()
     text = raw.decode("utf-8-sig")
     return list(csv.DictReader(io.StringIO(text)))
+
+
+load_flora = load_csv
 
 
 def clean(value: Any) -> str | None:
@@ -134,6 +138,53 @@ def import_flora(conn, rows: list[dict[str, str]], timestamp: str, limit: int) -
              clean(row.get("outcome_quote_source")), clean(row.get("source")), "flora"),
         )
         assertion(conn, "flora", "relationship", relation_id, "published_row", row, timestamp)
+    return dois
+
+
+def import_fred(conn, rows: list[dict[str, str]], timestamp: str, limit: int) -> set[str]:
+    """Import effect-level FReD records without harmonizing source judgments."""
+    selected = rows if limit <= 0 else rows[:limit]
+    dois: set[str] = set()
+    for row in selected:
+        effect_uid = clean(row.get("effect_uid"))
+        if not effect_uid:
+            continue
+        doi_o, doi_r = normalize_doi(row.get("doi_o")), normalize_doi(row.get("doi_r"))
+        owid = insert_work(conn, doi_o, clean(row.get("title_o")), as_year(row.get("year_o")),
+                           clean(row.get("journal_o")), None)
+        rwid = insert_work(conn, doi_r, clean(row.get("title_r")), as_year(row.get("year_r")),
+                           clean(row.get("journal_r")), clean(row.get("url_r")))
+        if doi_o:
+            dois.add(doi_o)
+        if doi_r:
+            dois.add(doi_r)
+        values = (
+            effect_uid, clean(row.get("entry_id")), clean(row.get("effect_id")), clean(row.get("fred_id")),
+            owid, rwid, doi_o, doi_r, clean(row.get("ref_o")), clean(row.get("ref_r")),
+            clean(row.get("url_r")), clean(row.get("study_o")), clean(row.get("study_r")),
+            clean(row.get("discipline")), clean(row.get("tags")), clean(row.get("description")),
+            clean(row.get("claim_text_o")), clean(row.get("claim_page_o")), clean(row.get("n_o")),
+            clean(row.get("es_value_o")), clean(row.get("es_type_o")), clean(row.get("pval_value_o")),
+            clean(row.get("prereg_o")), clean(row.get("n_r")), clean(row.get("es_value_r")),
+            clean(row.get("es_type_r")), clean(row.get("pval_value_r")), clean(row.get("prereg_r")),
+            clean(row.get("author_overlap")), clean(row.get("author_overlap_pct")),
+            clean(row.get("reported_success")), clean(row.get("reported_success_quote")),
+            clean(row.get("reported_success_quote_source")), "fred",
+        )
+        conn.execute(
+            """INSERT INTO effect_records(
+                 effect_uid,entry_id,effect_id,fred_id,original_work_id,report_work_id,
+                 original_doi,report_doi,original_reference,report_reference,report_url,
+                 original_study,report_study,discipline,tags,description,original_claim_text,
+                 original_claim_page,original_n,original_effect_value,original_effect_type,
+                 original_p_value,original_preregistration,report_n,report_effect_value,
+                 report_effect_type,report_p_value,report_preregistration,author_overlap,
+                 author_overlap_pct,reported_success,reported_success_quote,
+                 reported_success_quote_source,source_id)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            values,
+        )
+        assertion(conn, "fred", "effect", effect_uid, "published_row", row, timestamp)
     return dois
 
 
@@ -221,26 +272,34 @@ def import_openalex(conn, record: dict[str, Any], timestamp: str) -> None:
 
 def build(args: argparse.Namespace) -> dict[str, Any]:
     timestamp = now()
-    rows = load_flora(args.flora, args.cache, args.refresh)
+    rows = load_csv(args.flora, args.cache, args.refresh)
+    fred_rows = load_csv(args.fred, args.fred_cache, args.refresh)
     args.database.parent.mkdir(parents=True, exist_ok=True)
     if args.database.exists():
         args.database.unlink()
     with closing(init_db(args.database)) as conn:
         upsert_source(conn, "flora", "FLoRA", args.flora, "CC BY 4.0", timestamp)
+        upsert_source(conn, "fred", "FReD 2026.11.2", args.fred, "CC BY 4.0", timestamp)
         upsert_source(conn, "openalex", "OpenAlex", "https://openalex.org", "CC0 data", timestamp)
         dois = import_flora(conn, rows, timestamp, args.limit)
+        dois.update(import_fred(conn, fred_rows, timestamp, args.fred_limit))
         resolved = 0
         if not args.skip_openalex and dois:
-            for record in openalex_batches(sorted(dois), os.environ.get("OPENALEX_API_KEY")):
+            enrich_dois = sorted(dois)
+            if args.openalex_limit > 0:
+                enrich_dois = enrich_dois[:args.openalex_limit]
+            for record in openalex_batches(enrich_dois, os.environ.get("OPENALEX_API_KEY")):
                 import_openalex(conn, record, timestamp)
                 resolved += 1
         conn.commit()
         counts = {
             table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in ("works", "relationships", "persons", "organizations", "authorships", "affiliations", "source_assertions")
+            for table in ("works", "relationships", "effect_records", "persons", "organizations", "authorships", "affiliations", "source_assertions")
         }
     return {"database": str(args.database), "flora_rows_available": len(rows),
             "flora_rows_imported": len(rows) if args.limit <= 0 else min(args.limit, len(rows)),
+            "fred_rows_available": len(fred_rows),
+            "fred_rows_imported": len(fred_rows) if args.fred_limit <= 0 else min(args.fred_limit, len(fred_rows)),
             "openalex_works_resolved": resolved, **counts}
 
 
@@ -248,8 +307,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--flora", default=FLORA_URL, help="FLoRA CSV path or URL")
     parser.add_argument("--cache", type=Path, default=Path("data/raw/flora.csv"))
+    parser.add_argument("--fred", default=FRED_URL, help="FReD CSV path or URL")
+    parser.add_argument("--fred-cache", type=Path, default=Path("data/raw/fred.csv"))
     parser.add_argument("--database", type=Path, default=Path("data/lighthouse_mvp.sqlite"))
     parser.add_argument("--limit", type=int, default=25, help="Relationship rows (0 = all)")
+    parser.add_argument("--fred-limit", type=int, default=0, help="FReD effect rows (0 = all)")
+    parser.add_argument("--openalex-limit", type=int, default=100, help="DOIs to enrich (0 = all)")
     parser.add_argument("--refresh", action="store_true", help="Refresh the cached FLoRA CSV")
     parser.add_argument("--skip-openalex", action="store_true")
     return parser.parse_args()

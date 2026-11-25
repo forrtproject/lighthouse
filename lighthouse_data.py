@@ -109,6 +109,42 @@ CREATE TABLE IF NOT EXISTS relationships (
   source_label TEXT,
   source_id TEXT NOT NULL REFERENCES sources(source_id)
 );
+CREATE TABLE IF NOT EXISTS effect_records (
+  effect_uid TEXT PRIMARY KEY,
+  entry_id TEXT,
+  effect_id TEXT,
+  fred_id TEXT,
+  original_work_id TEXT REFERENCES works(work_id),
+  report_work_id TEXT REFERENCES works(work_id),
+  original_doi TEXT,
+  report_doi TEXT,
+  original_reference TEXT,
+  report_reference TEXT,
+  report_url TEXT,
+  original_study TEXT,
+  report_study TEXT,
+  discipline TEXT,
+  tags TEXT,
+  description TEXT,
+  original_claim_text TEXT,
+  original_claim_page TEXT,
+  original_n TEXT,
+  original_effect_value TEXT,
+  original_effect_type TEXT,
+  original_p_value TEXT,
+  original_preregistration TEXT,
+  report_n TEXT,
+  report_effect_value TEXT,
+  report_effect_type TEXT,
+  report_p_value TEXT,
+  report_preregistration TEXT,
+  author_overlap TEXT,
+  author_overlap_pct TEXT,
+  reported_success TEXT,
+  reported_success_quote TEXT,
+  reported_success_quote_source TEXT,
+  source_id TEXT NOT NULL REFERENCES sources(source_id)
+);
 CREATE TABLE IF NOT EXISTS source_assertions (
   assertion_id INTEGER PRIMARY KEY AUTOINCREMENT,
   source_id TEXT NOT NULL REFERENCES sources(source_id),
@@ -124,6 +160,8 @@ CREATE INDEX IF NOT EXISTS idx_authorships_person ON authorships(person_id);
 CREATE INDEX IF NOT EXISTS idx_affiliations_org ON affiliations(organization_id);
 CREATE INDEX IF NOT EXISTS idx_relationships_original ON relationships(original_work_id);
 CREATE INDEX IF NOT EXISTS idx_relationships_report ON relationships(report_work_id);
+CREATE INDEX IF NOT EXISTS idx_effects_original ON effect_records(original_work_id);
+CREATE INDEX IF NOT EXISTS idx_effects_report ON effect_records(report_work_id);
 """
 
 
@@ -161,13 +199,14 @@ class LighthouseStore:
 
     def overview(self) -> dict[str, int]:
         if not self.available:
-            return {"works": 0, "relationships": 0, "persons": 0, "organizations": 0}
+            return {"works": 0, "relationships": 0, "effects": 0, "persons": 0, "organizations": 0}
         with closing(connect(self.path)) as conn:
             return {
                 name: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                 for name, table in {
                     "works": "works",
                     "relationships": "relationships",
+                    "effects": "effect_records",
                     "persons": "persons",
                     "organizations": "organizations",
                 }.items()
@@ -208,6 +247,17 @@ class LighthouseStore:
                    ORDER BY r.relationship_id""",
                 (work_id, work_id),
             ))
+            effects = rows_as_dicts(conn.execute(
+                """SELECT e.*,
+                          ow.title AS original_title,
+                          rw.title AS report_title
+                   FROM effect_records e
+                   LEFT JOIN works ow ON ow.work_id = e.original_work_id
+                   LEFT JOIN works rw ON rw.work_id = e.report_work_id
+                   WHERE e.original_work_id = ? OR e.report_work_id = ?
+                   ORDER BY e.effect_uid""",
+                (work_id, work_id),
+            ))
             assertions = rows_as_dicts(conn.execute(
                 """SELECT s.name AS source_name, sa.field_name, sa.asserted_value,
                           sa.retrieved_at
@@ -217,7 +267,10 @@ class LighthouseStore:
                 (work_id,),
             ))
             return {"entity": dict(work), "authors": authors, "relationships": rels,
-                    "assertions": assertions, "denominator": len(rels)}
+                    "effects": effects, "assertions": assertions,
+                    "denominator": len(rels),
+                    "denominators": {"flora_relationships": len(rels),
+                                     "fred_effects": len(effects)}}
 
     def person(self, person_id: str) -> dict[str, Any] | None:
         if not self.available:
@@ -247,6 +300,11 @@ class LighthouseStore:
                    JOIN authorships a ON a.work_id IN (r.original_work_id, r.report_work_id)
                    WHERE a.person_id = ?""", (person_id,)
             )}
+            effect_ids = {row[0] for row in conn.execute(
+                """SELECT DISTINCT e.effect_uid FROM effect_records e
+                   JOIN authorships a ON a.work_id IN (e.original_work_id, e.report_work_id)
+                   WHERE a.person_id = ?""", (person_id,)
+            )}
             roles = rows_as_dicts(conn.execute(
                 """SELECT CASE WHEN a.work_id = r.original_work_id THEN 'original'
                                 ELSE 'replication_or_reproduction' END AS evidence_role,
@@ -257,7 +315,9 @@ class LighthouseStore:
                 (person_id,),
             ))
             return {"entity": dict(person), "works": works, "organizations": orgs,
-                    "evidence_roles": roles, "denominator": len(relationship_ids)}
+                    "evidence_roles": roles, "denominator": len(relationship_ids),
+                    "denominators": {"flora_relationships": len(relationship_ids),
+                                     "fred_effects": len(effect_ids)}}
 
     def organization(self, organization_id: str) -> dict[str, Any] | None:
         if not self.available:
@@ -283,8 +343,15 @@ class LighthouseStore:
                      ON f.work_id IN (r.original_work_id, r.report_work_id)
                    WHERE f.organization_id = ?""", (organization_id,)
             )}
+            effect_ids = {row[0] for row in conn.execute(
+                """SELECT DISTINCT e.effect_uid FROM effect_records e JOIN affiliations f
+                     ON f.work_id IN (e.original_work_id, e.report_work_id)
+                   WHERE f.organization_id = ?""", (organization_id,)
+            )}
             return {"entity": dict(org), "people": people, "works": works,
-                    "denominator": len(relationship_ids)}
+                    "denominator": len(relationship_ids),
+                    "denominators": {"flora_relationships": len(relationship_ids),
+                                     "fred_effects": len(effect_ids)}}
 
     def search(self, query: str, limit: int = 12) -> dict[str, list[dict[str, Any]]]:
         if not self.available or len(query.strip()) < 2:
