@@ -18,9 +18,12 @@ import markdown
 
 from flask import Blueprint, Flask, jsonify, render_template, request
 
+from lighthouse_data import LighthouseStore
+
 logger = logging.getLogger(__name__)
 
 DATA_PATH = Path(__file__).parent / "data" / "data.json"
+LIGHTHOUSE_DB_PATH = Path(__file__).parent / "data" / "lighthouse_mvp.sqlite"
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +180,10 @@ def _store() -> DataStore:
     return api_bp.store  # type: ignore[attr-defined]
 
 
+def _lighthouse_store() -> LighthouseStore:
+    return api_bp.lighthouse_store  # type: ignore[attr-defined]
+
+
 @api_bp.get("/fields")
 def get_fields():
     return jsonify(_store().fields)
@@ -326,11 +333,39 @@ def search():
     return jsonify(_store().search(q))
 
 
+@api_bp.get("/dossier/overview")
+def dossier_overview():
+    return jsonify(_lighthouse_store().overview())
+
+
+@api_bp.get("/dossier/search")
+def dossier_search():
+    return jsonify(_lighthouse_store().search(request.args.get("q", "")))
+
+
+@api_bp.get("/dossier/paper/<path:doi>")
+def paper_dossier(doi: str):
+    result = _lighthouse_store().work(doi)
+    return jsonify(result) if result else (jsonify({"error": "Paper not found"}), 404)
+
+
+@api_bp.get("/dossier/author/<person_id>")
+def author_dossier(person_id: str):
+    result = _lighthouse_store().person(person_id)
+    return jsonify(result) if result else (jsonify({"error": "Author not found"}), 404)
+
+
+@api_bp.get("/dossier/institution/<organization_id>")
+def institution_dossier(organization_id: str):
+    result = _lighthouse_store().organization(organization_id)
+    return jsonify(result) if result else (jsonify({"error": "Institution not found"}), 404)
+
+
 # ---------------------------------------------------------------------------
 # Application factory
 # ---------------------------------------------------------------------------
 
-def create_app(data_path: Path = DATA_PATH) -> Flask:
+def create_app(data_path: Path = DATA_PATH, lighthouse_db_path: Path = LIGHTHOUSE_DB_PATH) -> Flask:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -338,6 +373,7 @@ def create_app(data_path: Path = DATA_PATH) -> Flask:
 
     flask_app = Flask(__name__)
     api_bp.store = DataStore(data_path)  # type: ignore[attr-defined]
+    api_bp.lighthouse_store = LighthouseStore(lighthouse_db_path)  # type: ignore[attr-defined]
     flask_app.register_blueprint(api_bp)
 
     @flask_app.get("/")
@@ -353,6 +389,11 @@ def create_app(data_path: Path = DATA_PATH) -> Flask:
         md_path = Path(__file__).parent / "content" / "about.md"
         html = markdown.markdown(md_path.read_text(encoding="utf-8"), extensions=["extra", "toc"])
         return render_template("about.html", content=html)
+
+    @flask_app.get("/dossiers")
+    @flask_app.get("/dossier/<entity_type>/<path:entity_id>")
+    def dossiers(entity_type: str | None = None, entity_id: str | None = None):
+        return render_template("dossier.html", entity_type=entity_type, entity_id=entity_id)
 
     @flask_app.errorhandler(Exception)
     def handle_exception(exc: Exception):

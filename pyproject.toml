@@ -14,5 +14,9 @@ dependencies = [
 [project.scripts]
 lighthouse = "app:create_app"
 import-data = "import_xlsx:main"
+build-lighthouse-mvp = "build_lighthouse_mvp:main"
+
+[tool.setuptools]
+py-modules = ["app", "import_xlsx", "lighthouse_data", "build_lighthouse_mvp"]
 
 [tool.uv]

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Evidence dossiers — FORRT Lighthouse</title>
+<link rel="icon" type="image/webp" href="/static/images/icon.webp">
+<link rel="stylesheet" href="/static/css/fonts.css">
+<link rel="stylesheet" href="/static/css/tokens.css">
+<link rel="stylesheet" href="/static/css/dossier.css">
+</head>
+<body data-entity-type="{{ entity_type or '' }}" data-entity-id="{{ entity_id or '' }}">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="chrome">
+  <a href="/" class="brand" aria-label="FORRT Lighthouse home">
+    <img src="/static/images/logo.svg" alt="FORRT" height="24">
+    <span></span><strong>Lighthouse</strong>
+  </a>
+  <nav><a href="/explore">Effect map</a><a href="/dossiers" aria-current="page">Evidence dossiers</a><a href="/about">About</a></nav>
+</header>
+<main id="main">
+  <section class="hero">
+    <p class="eyebrow">MVP vertical slice · public data</p>
+    <h1>Follow evidence across papers, people, and institutions</h1>
+    <p>Every aggregate exposes its denominator and source. Attention indicators are descriptive, not a rigor score.</p>
+    <form id="search-form" role="search">
+      <label for="search">Find a DOI, title, author, or institution</label>
+      <div><input id="search" autocomplete="off" placeholder="Try a DOI, a paper title, or an author name"><button>Search</button></div>
+    </form>
+    <div id="overview" class="overview" aria-live="polite"></div>
+  </section>
+  <section id="results" class="results" hidden></section>
+  <article id="dossier" class="dossier" hidden aria-live="polite"></article>
+</main>
+<footer>Prototype: FLoRA relationships + OpenAlex entity metadata · Counts describe the imported slice, not all scholarship.</footer>
+<script src="/static/js/dossier.js"></script>
+</body>
+</html>
