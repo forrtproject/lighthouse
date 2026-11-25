@@ -102,7 +102,9 @@ rebuilds of the same inputs, so reviewer decisions can be replayed.
 `data/review/decisions.jsonl` holds one JSON object per line:
 `{"link_id": "xw-…", "decision": "accept"|"reject", "actor": "…", "rationale": "…"}`. A
 decision whose link no longer exists becomes an `orphaned_review_decision` validation event. It is
-never dropped silently.
+never dropped silently. Malformed decisions, or entries without a non-empty actor and rationale,
+become `invalid_review_decision` findings and leave the link quarantined; they never default to
+rejection.
 
 ## Validation, quarantine and decision history
 
@@ -180,6 +182,8 @@ shifted between the FReD version the Observatory imported and 2026.11.2.
   duplicate FLoRA- or FReD-derived evidence recorded under different DOIs.
 - DOI normalisation is deliberately strict: it lowercases and strips the resolver prefix. Variants
   such as URL-encoded slashes are surfaced as hints, not fixed.
+- If OpenAlex returns a canonical DOI different from the DOI requested, the response is not allowed
+  to create an unlinked work or silently establish an alias; that alias needs explicit review.
 - Containment relies on FLoRA's DOI pairs. 149 FLoRA rows lack a DOI side and cannot receive
   containment links.
 - Author and institution coverage depends on OpenAlex enrichment, which is capped at 100 DOIs by

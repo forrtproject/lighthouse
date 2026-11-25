@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from build_lighthouse_mvp import import_fred, import_observatory, upsert_source
+from build_lighthouse_mvp import import_fred, import_observatory, import_openalex, upsert_source
 from lighthouse_data import LighthouseStore, init_db, normalize_doi
 
 
@@ -91,6 +91,24 @@ class LighthouseDataTests(unittest.TestCase):
                 ).fetchone()
                 self.assertEqual(record[0], "observatory:snapshot.csv:2")
                 self.assertEqual(record[1], "fred:1981")
+            conn.close()
+
+    def test_openalex_alias_does_not_create_an_unlinked_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "openalex.sqlite"
+            with init_db(db) as conn:
+                upsert_source(conn, "openalex", "OpenAlex", "u", "CC0", "t")
+                conn.execute(
+                    "INSERT INTO works(work_id,doi,title) VALUES(?,?,?)",
+                    ("requested", "10.1002/legacy-encoded-doi", "Requested work"),
+                )
+                imported = import_openalex(conn, {
+                    "id": "https://openalex.org/W1",
+                    "ids": {"doi": "https://doi.org/10.1002/canonical-doi"},
+                    "title": "Canonical work",
+                }, "t")
+                self.assertFalse(imported)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM works").fetchone()[0], 1)
             conn.close()
 
 

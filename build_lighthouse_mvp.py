@@ -257,11 +257,18 @@ def openalex_batches(dois: list[str], api_key: str | None, batch_size: int = 40)
             time.sleep(0.15)
 
 
-def import_openalex(conn, record: dict[str, Any], timestamp: str) -> None:
+def import_openalex(conn, record: dict[str, Any], timestamp: str) -> bool:
     doi = normalize_doi((record.get("ids") or {}).get("doi") or record.get("doi"))
     if not doi:
-        return
-    wid = work_id(doi)
+        return False
+    existing = conn.execute("SELECT work_id FROM works WHERE doi = ?", (doi,)).fetchone()
+    if not existing:
+        # OpenAlex can return a canonical DOI that differs from the queried
+        # legacy/encoded DOI. Do not create an unlinked work or silently decide
+        # that the identifiers are aliases; alias resolution belongs in the
+        # explicit reviewable crosswalk layer.
+        return False
+    wid = existing[0]
     primary_location = record.get("primary_location") or {}
     source = primary_location.get("source") or {}
     best_oa = record.get("best_oa_location") or {}
@@ -324,6 +331,7 @@ def import_openalex(conn, record: dict[str, Any], timestamp: str) -> None:
                    (work_id,person_id,organization_id,provenance_source_id,confidence)
                    VALUES(?,?,?,?,?)""", (wid, aid, oid, "openalex", confidence_o),
             )
+    return True
 
 
 def source_sha256(source: str, cache: Path) -> str:
@@ -417,8 +425,8 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
             if args.openalex_limit > 0:
                 enrich_dois = enrich_dois[:args.openalex_limit]
             for record in openalex_batches(enrich_dois, os.environ.get("OPENALEX_API_KEY")):
-                import_openalex(conn, record, timestamp)
-                resolved += 1
+                if import_openalex(conn, record, timestamp):
+                    resolved += 1
         conn.commit()
         counts = {
             table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]

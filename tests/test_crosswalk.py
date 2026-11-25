@@ -206,9 +206,29 @@ class CrosswalkTests(unittest.TestCase):
         with closing(connect(self.db)) as conn:
             stats = apply_review_ledger(conn, ledger, "run-2")
             conn.commit()
-        self.assertEqual(stats, {"applied": 1, "orphaned": 1})
+        self.assertEqual(stats, {"applied": 1, "orphaned": 1, "invalid": 0})
         cov = LighthouseStore(self.db).work("10.1/manylabs")["coverage"]
         self.assertEqual(cov["unique_effect_level_units"]["count"], 4)  # reviewer-accepted link now merges
+
+    def test_invalid_review_ledger_entry_never_defaults_to_rejection(self):
+        link = links(self.db, left_id=rec(5), method="candidate:doi_pair+features")[0]
+        ledger = Path(self.tmp.name) / "invalid-decisions.jsonl"
+        ledger.write_text(json.dumps({
+            "link_id": link["link_id"], "decision": "approve", "actor": "reviewer",
+            "rationale": "a typo must not become a rejection",
+        }) + "\n", encoding="utf-8")
+        with closing(connect(self.db)) as conn:
+            stats = apply_review_ledger(conn, ledger, "run-invalid")
+            status = conn.execute(
+                "SELECT status FROM crosswalk_links WHERE link_id=?", (link["link_id"],)
+            ).fetchone()[0]
+            invalid = conn.execute(
+                "SELECT COUNT(*) FROM validation_events WHERE rule_id='invalid_review_decision'"
+            ).fetchone()[0]
+            conn.commit()
+        self.assertEqual(stats, {"applied": 0, "orphaned": 0, "invalid": 1})
+        self.assertEqual(status, "quarantined")
+        self.assertEqual(invalid, 1)
 
 
 class DossierApiTests(unittest.TestCase):

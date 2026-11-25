@@ -267,7 +267,7 @@ def apply_review_ledger(conn, path: Path, run_id: str) -> dict[str, int]:
     survive rebuilds while the inputs are unchanged. Decisions on subjects that
     no longer exist are logged as validation events instead of silently lost.
     """
-    stats = {"applied": 0, "orphaned": 0}
+    stats = {"applied": 0, "orphaned": 0, "invalid": 0}
     if not path.exists():
         return stats
     for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
@@ -275,6 +275,19 @@ def apply_review_ledger(conn, path: Path, run_id: str) -> dict[str, int]:
             continue
         entry = json.loads(line)
         link_id = entry.get("link_id", "")
+        decision = entry.get("decision")
+        actor = str(entry.get("actor") or "").strip()
+        rationale = str(entry.get("rationale") or "").strip()
+        if decision not in {"accept", "reject"} or not actor or not rationale:
+            record_findings(
+                conn, run_id, "lighthouse-review", "review_decision", f"{path.name}:{line_no}",
+                [Finding(
+                    "invalid_review_decision", "decision", str(decision), "flag",
+                    "review decision must be accept or reject and include a non-empty actor and rationale",
+                )],
+            )
+            stats["invalid"] += 1
+            continue
         exists = conn.execute("SELECT 1 FROM crosswalk_links WHERE link_id=?", (link_id,)).fetchone()
         if not exists:
             record_findings(conn, run_id, "lighthouse-review", "review_decision", f"{path.name}:{line_no}",
@@ -282,7 +295,6 @@ def apply_review_ledger(conn, path: Path, run_id: str) -> dict[str, int]:
                                      "reviewer decision refers to a link absent from this build")])
             stats["orphaned"] += 1
             continue
-        review_link(conn, link_id, entry.get("decision") == "accept", entry.get("actor", "unknown"),
-                    entry.get("rationale", ""), run_id)
+        review_link(conn, link_id, decision == "accept", actor, rationale, run_id)
         stats["applied"] += 1
     return stats
