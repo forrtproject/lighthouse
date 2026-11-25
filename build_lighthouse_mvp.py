@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import os
@@ -19,9 +20,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from lighthouse_crosswalk import FRED_RELEASE, build_crosswalk
 from lighthouse_data import (
     init_db, json_text, local_entity_id, normalize_doi, short_openalex_id,
 )
+from lighthouse_validation import apply_review_ledger, record_findings, validate_record
 
 
 FLORA_URL = "https://raw.githubusercontent.com/forrtproject/flora-validation/main/output/flora.csv"
@@ -323,24 +326,91 @@ def import_openalex(conn, record: dict[str, Any], timestamp: str) -> None:
             )
 
 
+def source_sha256(source: str, cache: Path) -> str:
+    path = Path(source) if not source.startswith(("http://", "https://")) else cache
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def snapshot(conn, source_id: str, version: str, sha: str | None, rows: int, timestamp: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO source_snapshots(source_id,version,sha256,row_count,retrieved_at) "
+                 "VALUES(?,?,?,?,?)", (source_id, version, sha, rows, timestamp))
+
+
+def validate_sources(conn, run_id: str, timestamp: str, flora_rows, fred_rows, observatory_rows,
+                     observatory_version: str) -> dict[str, dict[str, int]]:
+    """Run the source-neutral rule set on every imported raw row."""
+    summary: dict[str, dict[str, int]] = {}
+    batches = (
+        ("flora", "flora_relationship", ((clean(r.get("id")), r) for r in flora_rows)),
+        ("fred", "fred_effect", ((clean(r.get("effect_uid")), r) for r in fred_rows)),
+        ("observatory", "observatory_record",
+         ((f"observatory:{observatory_version}:{n}", r) for n, r in enumerate(observatory_rows, start=2))),
+    )
+    for source_id, entity_type, items in batches:
+        counts = {"reject": 0, "flag": 0, "info": 0}
+        for index, (entity_id, row) in enumerate(items):
+            entity_id = entity_id or f"{source_id}:row-{index + 2}"
+            for finding in record_findings(conn, run_id, source_id, entity_type, entity_id,
+                                           validate_record(source_id, row), timestamp):
+                counts[finding.severity] += 1
+        summary[source_id] = counts
+    return summary
+
+
+def write_reports(directory: Path, crosswalk: dict[str, Any]) -> list[str]:
+    directory.mkdir(parents=True, exist_ok=True)
+    columns = ["source_row_number", "record_id", "upstream_effect_id", "legacy_effect_id", "effect_uid",
+               "fred_release", "status", "reason", "method", "confidence", "original_doi_agrees",
+               "report_doi_agrees", "observatory_original_doi", "fred_original_doi",
+               "observatory_report_doi", "fred_report_doi", "hints", "link_id"]
+    upstream_csv = directory / "fred_upstream_crosswalk.csv"
+    with upstream_csv.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for row in crosswalk["upstream_rows"]:
+            writer.writerow({**row, "hints": json_text(row.get("hints"))})
+    summary_json = directory / "crosswalk_summary.json"
+    summary_json.write_text(json.dumps({k: v for k, v in crosswalk.items() if k != "upstream_rows"},
+                                       indent=2), encoding="utf-8")
+    return [str(upstream_csv), str(summary_json)]
+
+
 def build(args: argparse.Namespace) -> dict[str, Any]:
     timestamp = now()
+    run_id = f"run-{timestamp.replace(':', '').replace('-', '')[:15]}"
     rows = load_csv(args.flora, args.cache, args.refresh)
     fred_rows = load_csv(args.fred, args.fred_cache, args.refresh)
     observatory_rows = load_csv(args.observatory, args.observatory_cache, args.refresh)
+    shas = {"flora": source_sha256(args.flora, args.cache),
+            "fred": source_sha256(args.fred, args.fred_cache),
+            "observatory": source_sha256(args.observatory, args.observatory_cache)}
+    flora_version = f"flora-main@sha256:{shas['flora'][:12]}"
     args.database.parent.mkdir(parents=True, exist_ok=True)
     if args.database.exists():
         args.database.unlink()
     with closing(init_db(args.database)) as conn:
+        conn.execute("INSERT INTO pipeline_runs(run_id,started_at,parameters) VALUES(?,?,?)",
+                     (run_id, timestamp, json_text({k: str(v) for k, v in vars(args).items()})))
         upsert_source(conn, "flora", "FLoRA", args.flora, "CC BY 4.0", timestamp)
-        upsert_source(conn, "fred", "FReD 2026.11.2", args.fred, "CC BY 4.0", timestamp)
+        upsert_source(conn, "fred", f"FReD {FRED_RELEASE}", args.fred, "CC BY 4.0", timestamp)
         upsert_source(conn, "observatory", f"Metascience Observatory {args.observatory_version}",
                       args.observatory, "CC BY 4.0", timestamp)
         upsert_source(conn, "openalex", "OpenAlex", "https://openalex.org", "CC0 data", timestamp)
+        flora_sel = rows if args.limit <= 0 else rows[:args.limit]
+        fred_sel = fred_rows if args.fred_limit <= 0 else fred_rows[:args.fred_limit]
+        obs_sel = observatory_rows if args.observatory_limit <= 0 else observatory_rows[:args.observatory_limit]
+        snapshot(conn, "flora", flora_version, shas["flora"], len(flora_sel), timestamp)
+        snapshot(conn, "fred", FRED_RELEASE, shas["fred"], len(fred_sel), timestamp)
+        snapshot(conn, "observatory", args.observatory_version, shas["observatory"], len(obs_sel), timestamp)
         dois = import_flora(conn, rows, timestamp, args.limit)
         dois.update(import_fred(conn, fred_rows, timestamp, args.fred_limit))
         dois.update(import_observatory(conn, observatory_rows, timestamp,
                                        args.observatory_limit, args.observatory_version))
+        validation = validate_sources(conn, run_id, timestamp, flora_sel, fred_sel, obs_sel,
+                                      args.observatory_version)
+        crosswalk = build_crosswalk(conn, run_id, timestamp, flora_version, args.observatory_version)
+        review = apply_review_ledger(conn, args.review_ledger, run_id)
+        reports = write_reports(args.reports, crosswalk)
         resolved = 0
         if not args.skip_openalex and dois:
             enrich_dois = sorted(dois)
@@ -353,9 +423,13 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
         counts = {
             table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             for table in ("works", "relationships", "effect_records", "observatory_records",
-                          "persons", "organizations", "authorships", "affiliations", "source_assertions")
+                          "persons", "organizations", "authorships", "affiliations", "source_assertions",
+                          "crosswalk_links", "validation_events", "quarantine_records", "decision_history")
         }
-    return {"database": str(args.database), "flora_rows_available": len(rows),
+    return {"database": str(args.database), "run_id": run_id, "validation": validation,
+            "crosswalk": {k: v for k, v in crosswalk.items() if k != "upstream_rows"},
+            "review_ledger": review, "reports": reports,
+            "flora_rows_available": len(rows),
             "flora_rows_imported": len(rows) if args.limit <= 0 else min(args.limit, len(rows)),
             "fred_rows_available": len(fred_rows),
             "fred_rows_imported": len(fred_rows) if args.fred_limit <= 0 else min(args.fred_limit, len(fred_rows)),
@@ -374,7 +448,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--observatory-cache", type=Path, default=Path("data/raw/observatory.csv"))
     parser.add_argument("--observatory-version", default=OBSERVATORY_VERSION)
     parser.add_argument("--database", type=Path, default=Path("data/lighthouse_mvp.sqlite"))
-    parser.add_argument("--limit", type=int, default=25, help="Relationship rows (0 = all)")
+    parser.add_argument("--limit", type=int, default=0, help="FLoRA relationship rows (0 = all)")
+    parser.add_argument("--reports", type=Path, default=Path("data/reports"),
+                        help="Directory for generated crosswalk reports (git-ignored)")
+    parser.add_argument("--review-ledger", type=Path, default=Path("data/review/decisions.jsonl"),
+                        help="Local JSONL of reviewer decisions replayed after each rebuild")
     parser.add_argument("--fred-limit", type=int, default=0, help="FReD effect rows (0 = all)")
     parser.add_argument("--observatory-limit", type=int, default=0, help="Observatory rows (0 = all)")
     parser.add_argument("--openalex-limit", type=int, default=100, help="DOIs to enrich (0 = all)")

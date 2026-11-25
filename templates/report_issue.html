@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Report a data issue — FORRT Lighthouse</title>
+<link rel="icon" type="image/webp" href="/static/images/icon.webp">
+<link rel="stylesheet" href="/static/css/fonts.css">
+<link rel="stylesheet" href="/static/css/tokens.css">
+<link rel="stylesheet" href="/static/css/dossier.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="chrome">
+  <a href="/" class="brand" aria-label="FORRT Lighthouse home">
+    <img src="/static/images/logo.svg" alt="FORRT" height="24">
+    <span></span><strong>Lighthouse</strong>
+  </a>
+  <nav><a href="/explore">Effect map</a><a href="/dossiers">Evidence dossiers</a><a href="/about">About</a></nav>
+</header>
+<main id="main">
+  <section class="hero">
+    <p class="eyebrow">Corrections · local prototype</p>
+    <h1>Report a data issue</h1>
+    <p>Reports are stored locally for maintainer review. Nothing is sent to FORRT, the Observatory, or any other service. Do not include personal data.</p>
+  </section>
+  <form id="issue-form" class="issue-form" method="post" action="/api/report-issue">
+    <label for="entity_type">Entity type</label>
+    <select id="entity_type" name="entity_type" required>
+      {% for t in entity_types %}<option value="{{ t }}" {% if prefill.entity_type == t %}selected{% endif %}>{{ t }}</option>{% endfor %}
+    </select>
+    <label for="entity_id">Entity identifier</label>
+    <input id="entity_id" name="entity_id" value="{{ prefill.entity_id }}" required maxlength="300">
+    <label for="field">Field</label>
+    <input id="field" name="field" value="{{ prefill.field }}" maxlength="120" placeholder="e.g. report_doi, original_n, crosswalk">
+    <label for="value">Current value</label>
+    <input id="value" name="value" value="{{ prefill.value }}" maxlength="2000">
+    <label for="source">Source</label>
+    <input id="source" name="source" value="{{ prefill.source }}" maxlength="120" placeholder="FLoRA, FReD 2026.11.2, Observatory snapshot, OpenAlex">
+    <label for="category">Issue category</label>
+    <select id="category" name="category" required>
+      {% for key, label in categories.items() %}<option value="{{ key }}" {% if prefill.category == key %}selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select>
+    <label for="suggested_value">Suggested value (optional)</label>
+    <input id="suggested_value" name="suggested_value" value="{{ prefill.suggested_value }}" maxlength="2000">
+    <label for="description">What is wrong, and what is your evidence?</label>
+    <textarea id="description" name="description" required maxlength="5000" rows="6">{{ prefill.description }}</textarea>
+    <button type="submit">Save report locally</button>
+  </form>
+  <section id="issue-result" class="panel" hidden aria-live="polite"></section>
+</main>
+<footer>Prototype correction intake · reports persist to a local, git-ignored JSONL file.</footer>
+<script src="/static/js/report_issue.js"></script>
+</body>
+</html>

@@ -12,7 +12,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import uuid
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 import markdown
 
@@ -24,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 DATA_PATH = Path(__file__).parent / "data" / "data.json"
 LIGHTHOUSE_DB_PATH = Path(__file__).parent / "data" / "lighthouse_mvp.sqlite"
+ISSUE_REPORT_PATH = Path(__file__).parent / "data" / "issue_reports" / "issue_reports.jsonl"
 
 
 # ---------------------------------------------------------------------------
@@ -34,8 +37,12 @@ class DataStore:
     """Loads data.json once and builds O(1) lookup indexes."""
 
     def __init__(self, path: Path) -> None:
-        with open(path, encoding="utf-8") as fh:
-            raw = json.load(fh)
+        if Path(path).exists():
+            with open(path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        else:  # generated file absent (clean checkout / tests): serve an empty effect map
+            logger.warning("Effect-map data not found at %s; serving an empty effect map", path)
+            raw = {"effects": [], "papers": [], "wikis": []}
 
         self.effects: list[dict] = raw["effects"]
         self.papers: list[dict] = raw["papers"]
@@ -361,11 +368,105 @@ def institution_dossier(organization_id: str):
     return jsonify(result) if result else (jsonify({"error": "Institution not found"}), 404)
 
 
+@api_bp.get("/crosswalk/summary")
+def crosswalk_summary():
+    return jsonify(_lighthouse_store().crosswalk_summary())
+
+
+@api_bp.get("/crosswalk/links")
+def crosswalk_links():
+    args = request.args
+    try:
+        limit, offset = int(args.get("limit", 100)), int(args.get("offset", 0))
+    except ValueError:
+        return jsonify({"error": "limit and offset must be integers"}), 400
+    status = args.get("status") or None
+    if status and status not in {"accepted", "quarantined", "rejected"}:
+        return jsonify({"error": "status must be accepted, quarantined, or rejected"}), 400
+    return jsonify(_lighthouse_store().crosswalk_links(
+        status=status, method=args.get("method") or None,
+        record_id=args.get("record_id") or None, limit=limit, offset=offset))
+
+
+@api_bp.get("/decisions/<subject_type>/<path:subject_id>")
+def decision_history(subject_type: str, subject_id: str):
+    if subject_type not in {"crosswalk_link", "quarantine_record"}:
+        return jsonify({"error": "unknown subject type"}), 400
+    return jsonify(_lighthouse_store().decisions(subject_type, subject_id))
+
+
+@api_bp.get("/validation/<path:entity_id>")
+def validation_events(entity_id: str):
+    return jsonify(_lighthouse_store().validation_events(entity_id))
+
+
+# ---------------------------------------------------------------------------
+# Local data-issue reports (never sent to any external service)
+# ---------------------------------------------------------------------------
+
+ISSUE_CATEGORIES = {
+    "wrong_value": "A value is wrong or mis-transcribed",
+    "wrong_crosswalk_match": "Records were linked that describe different effects",
+    "missed_crosswalk_match": "Records describe the same effect but are not linked",
+    "duplicate_record": "The same evidence appears twice within one source",
+    "missing_record": "Evidence is missing from this dossier",
+    "wrong_author_or_affiliation": "Author or work-time affiliation is wrong",
+    "retraction_or_correction": "A retraction, correction, or expression of concern is missing",
+    "other": "Something else",
+}
+ISSUE_ENTITY_TYPES = {"paper", "author", "institution", "flora_relationship", "fred_effect",
+                      "observatory_record", "crosswalk_link"}
+ISSUE_FIELD_LIMITS = {"entity_type": 40, "entity_id": 300, "field": 120, "value": 2000,
+                      "source": 120, "category": 40, "description": 5000, "suggested_value": 2000}
+
+
+def build_issue_payload(data: dict) -> tuple[dict | None, list[str]]:
+    errors = []
+    clean = {}
+    for key, limit in ISSUE_FIELD_LIMITS.items():
+        value = str(data.get(key) or "").strip()
+        if len(value) > limit:
+            errors.append(f"{key} exceeds {limit} characters")
+        clean[key] = value
+    if clean["entity_type"] not in ISSUE_ENTITY_TYPES:
+        errors.append("entity_type is not recognised")
+    if not clean["entity_id"]:
+        errors.append("entity_id is required")
+    if clean["category"] not in ISSUE_CATEGORIES:
+        errors.append("category is not recognised")
+    if not clean["description"]:
+        errors.append("description is required")
+    if errors:
+        return None, errors
+    return {
+        "report_id": f"issue-{uuid.uuid4().hex[:12]}",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "status": "pending_local_review",
+        "sent_externally": False,
+        "delivery": "persisted to a local JSONL file for maintainer review; no external service is contacted",
+        **clean,
+    }, []
+
+
+@api_bp.post("/report-issue")
+def report_issue():
+    data = request.get_json(silent=True) if request.is_json else request.form.to_dict()
+    payload, errors = build_issue_payload(data or {})
+    if errors:
+        return jsonify({"errors": errors}), 400
+    path: Path = api_bp.issue_report_path  # type: ignore[attr-defined]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+    return jsonify(payload), 201
+
+
 # ---------------------------------------------------------------------------
 # Application factory
 # ---------------------------------------------------------------------------
 
-def create_app(data_path: Path = DATA_PATH, lighthouse_db_path: Path = LIGHTHOUSE_DB_PATH) -> Flask:
+def create_app(data_path: Path = DATA_PATH, lighthouse_db_path: Path = LIGHTHOUSE_DB_PATH,
+               issue_report_path: Path = ISSUE_REPORT_PATH) -> Flask:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -374,7 +475,14 @@ def create_app(data_path: Path = DATA_PATH, lighthouse_db_path: Path = LIGHTHOUS
     flask_app = Flask(__name__)
     api_bp.store = DataStore(data_path)  # type: ignore[attr-defined]
     api_bp.lighthouse_store = LighthouseStore(lighthouse_db_path)  # type: ignore[attr-defined]
+    api_bp.issue_report_path = Path(issue_report_path)  # type: ignore[attr-defined]
     flask_app.register_blueprint(api_bp)
+
+    @flask_app.get("/report-issue")
+    def report_issue_form():
+        prefill = {key: request.args.get(key, "")[:limit] for key, limit in ISSUE_FIELD_LIMITS.items()}
+        return render_template("report_issue.html", prefill=prefill, categories=ISSUE_CATEGORIES,
+                               entity_types=sorted(ISSUE_ENTITY_TYPES))
 
     @flask_app.get("/")
     def landing():
