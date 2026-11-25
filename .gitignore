@@ -11,3 +11,4 @@ data/
 # Dev / OS
 .DS_Store
 *.pid
+server-*.log
