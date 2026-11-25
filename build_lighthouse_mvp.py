@@ -26,6 +26,8 @@ from lighthouse_data import (
 
 FLORA_URL = "https://raw.githubusercontent.com/forrtproject/flora-validation/main/output/flora.csv"
 FRED_URL = "https://zenodo.org/api/records/24475962/files/fred.csv/content"
+OBSERVATORY_URL = "https://raw.githubusercontent.com/The-Metascience-Observatory/metascience-observatory-website/main/data/replications_database.csv"
+OBSERVATORY_VERSION = "replications_database_2026_11_05_180641.csv"
 OPENALEX_URL = "https://api.openalex.org/works"
 
 
@@ -188,6 +190,57 @@ def import_fred(conn, rows: list[dict[str, str]], timestamp: str, limit: int) ->
     return dois
 
 
+def import_observatory(conn, rows: list[dict[str, str]], timestamp: str,
+                       limit: int, snapshot_version: str) -> set[str]:
+    """Import the CC BY 4.0 Observatory snapshot as version-scoped assertions.
+
+    Row numbers are stable only inside a named snapshot. `upstream_effect_id`
+    remains separate because it is not populated for every record and because
+    the snapshot legitimately contains many rows per DOI pair.
+    """
+    selected = rows if limit <= 0 else rows[:limit]
+    dois: set[str] = set()
+    for row_number, row in enumerate(selected, start=2):
+        doi_o = normalize_doi(row.get("original_url"))
+        doi_r = normalize_doi(row.get("replication_url"))
+        owid = insert_work(conn, doi_o, clean(row.get("original_title")),
+                           as_year(row.get("original_year")), clean(row.get("original_journal")), None)
+        rwid = insert_work(conn, doi_r, clean(row.get("replication_title")),
+                           as_year(row.get("replication_year")), clean(row.get("replication_journal")), None)
+        if doi_o:
+            dois.add(doi_o)
+        if doi_r:
+            dois.add(doi_r)
+        record_id = f"observatory:{snapshot_version}:{row_number}"
+        conn.execute(
+            """INSERT INTO observatory_records(
+                 record_id,snapshot_version,source_row_number,upstream_effect_id,
+                 original_work_id,report_work_id,original_doi,report_doi,description,
+                 result,replication_type,original_n,original_effect_value,original_effect_type,
+                 original_effect_r,original_p_value,report_n,report_effect_value,
+                 report_effect_type,report_effect_r,report_p_value,field,discipline,
+                 subdiscipline,tags,initiative_tag,validation_status,validated_person,
+                 source_label,explanation,confidence,ai_version,source_id)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (record_id, snapshot_version, row_number, clean(row.get("upstream_effect_id")),
+             owid, rwid, doi_o, doi_r, clean(row.get("description")), clean(row.get("result")),
+             clean(row.get("replication_type")), clean(row.get("original_n")),
+             clean(row.get("original_es")), clean(row.get("original_es_type")),
+             clean(row.get("original_es_r")), clean(row.get("original_p_value")),
+             clean(row.get("replication_n")), clean(row.get("replication_es")),
+             clean(row.get("replication_es_type")), clean(row.get("replication_es_r")),
+             clean(row.get("replication_p_value")), clean(row.get("field")),
+             clean(row.get("discipline")), clean(row.get("subdiscipline")), clean(row.get("tags")),
+             clean(row.get("replication_initiative_tag")), clean(row.get("validated")),
+             clean(row.get("validated_person")), clean(row.get("source")),
+             clean(row.get("explanation")), clean(row.get("confidence")),
+             clean(row.get("ai_version")), "observatory"),
+        )
+        assertion(conn, "observatory", "observatory_record", record_id,
+                  "published_row", row, timestamp)
+    return dois
+
+
 def openalex_batches(dois: list[str], api_key: str | None, batch_size: int = 40):
     for start in range(0, len(dois), batch_size):
         batch = dois[start:start + batch_size]
@@ -274,15 +327,20 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
     timestamp = now()
     rows = load_csv(args.flora, args.cache, args.refresh)
     fred_rows = load_csv(args.fred, args.fred_cache, args.refresh)
+    observatory_rows = load_csv(args.observatory, args.observatory_cache, args.refresh)
     args.database.parent.mkdir(parents=True, exist_ok=True)
     if args.database.exists():
         args.database.unlink()
     with closing(init_db(args.database)) as conn:
         upsert_source(conn, "flora", "FLoRA", args.flora, "CC BY 4.0", timestamp)
         upsert_source(conn, "fred", "FReD 2026.11.2", args.fred, "CC BY 4.0", timestamp)
+        upsert_source(conn, "observatory", f"Metascience Observatory {args.observatory_version}",
+                      args.observatory, "CC BY 4.0", timestamp)
         upsert_source(conn, "openalex", "OpenAlex", "https://openalex.org", "CC0 data", timestamp)
         dois = import_flora(conn, rows, timestamp, args.limit)
         dois.update(import_fred(conn, fred_rows, timestamp, args.fred_limit))
+        dois.update(import_observatory(conn, observatory_rows, timestamp,
+                                       args.observatory_limit, args.observatory_version))
         resolved = 0
         if not args.skip_openalex and dois:
             enrich_dois = sorted(dois)
@@ -294,12 +352,15 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
         conn.commit()
         counts = {
             table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in ("works", "relationships", "effect_records", "persons", "organizations", "authorships", "affiliations", "source_assertions")
+            for table in ("works", "relationships", "effect_records", "observatory_records",
+                          "persons", "organizations", "authorships", "affiliations", "source_assertions")
         }
     return {"database": str(args.database), "flora_rows_available": len(rows),
             "flora_rows_imported": len(rows) if args.limit <= 0 else min(args.limit, len(rows)),
             "fred_rows_available": len(fred_rows),
             "fred_rows_imported": len(fred_rows) if args.fred_limit <= 0 else min(args.fred_limit, len(fred_rows)),
+            "observatory_rows_available": len(observatory_rows),
+            "observatory_rows_imported": len(observatory_rows) if args.observatory_limit <= 0 else min(args.observatory_limit, len(observatory_rows)),
             "openalex_works_resolved": resolved, **counts}
 
 
@@ -309,9 +370,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cache", type=Path, default=Path("data/raw/flora.csv"))
     parser.add_argument("--fred", default=FRED_URL, help="FReD CSV path or URL")
     parser.add_argument("--fred-cache", type=Path, default=Path("data/raw/fred.csv"))
+    parser.add_argument("--observatory", default=OBSERVATORY_URL, help="Observatory CSV path or URL")
+    parser.add_argument("--observatory-cache", type=Path, default=Path("data/raw/observatory.csv"))
+    parser.add_argument("--observatory-version", default=OBSERVATORY_VERSION)
     parser.add_argument("--database", type=Path, default=Path("data/lighthouse_mvp.sqlite"))
     parser.add_argument("--limit", type=int, default=25, help="Relationship rows (0 = all)")
     parser.add_argument("--fred-limit", type=int, default=0, help="FReD effect rows (0 = all)")
+    parser.add_argument("--observatory-limit", type=int, default=0, help="Observatory rows (0 = all)")
     parser.add_argument("--openalex-limit", type=int, default=100, help="DOIs to enrich (0 = all)")
     parser.add_argument("--refresh", action="store_true", help="Refresh the cached FLoRA CSV")
     parser.add_argument("--skip-openalex", action="store_true")
