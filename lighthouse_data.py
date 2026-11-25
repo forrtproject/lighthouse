@@ -11,6 +11,8 @@ import hashlib
 import json
 import re
 import sqlite3
+import urllib.parse
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Iterable
@@ -22,7 +24,14 @@ DOI_PREFIXES = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.I)
 def normalize_doi(value: str | None) -> str | None:
     if not value:
         return None
-    doi = DOI_PREFIXES.sub("", str(value).strip()).strip().lower()
+    raw = urllib.parse.unquote(str(value).strip())
+    # Accept a DOI resolver URL exactly as a user would paste it. Strip URL
+    # query/fragment material without applying that rule to bare DOI strings,
+    # whose suffix grammar is intentionally broad.
+    if re.match(r"^https?://(?:dx\.)?doi\.org/", raw, re.I):
+        parsed = urllib.parse.urlsplit(raw)
+        raw = parsed.path.lstrip("/")
+    doi = DOI_PREFIXES.sub("", raw).strip().lower().rstrip(".,;")
     if not doi or not doi.startswith("10.") or "/" not in doi:
         return None
     return doi
@@ -509,6 +518,146 @@ def attach_crosswalk(conn: sqlite3.Connection, records: list[dict[str, Any]], ke
         record["quarantine"] = quarantines.get(record[key], [])
 
 
+def _canonical_outcome(value: Any) -> str | None:
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    aliases = {
+        "success": "success", "successful": "success",
+        "failure": "failure", "failed": "failure",
+        "inconclusive": "inconclusive", "mixed": "mixed",
+        "reversal": "reversal", "uninformative": "uninformative",
+        "descriptive only": "descriptive_only",
+        "statistically successful but flawed": "qualified_success",
+    }
+    return aliases.get(text, text)
+
+
+def _number(value: Any) -> float | None:
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def paper_evidence_summary(work: dict[str, Any], authors: list[dict[str, Any]],
+                           relationships: list[dict[str, Any]], effects: list[dict[str, Any]],
+                           observatory: list[dict[str, Any]]) -> dict[str, Any]:
+    """User-facing synthesis that keeps source judgments and granularity visible."""
+    work_id, doi = work["work_id"], work["doi"]
+    role_counts = Counter()
+    source_outcomes: dict[str, Counter] = {
+        "FLoRA": Counter(), "FReD": Counter(), "Observatory": Counter(),
+    }
+    claims = Counter()
+    initiatives = Counter()
+    linked: dict[str, dict[str, Any]] = {}
+
+    def add_linked(row: dict[str, Any], source: str, outcome: Any,
+                   sample_size: Any = None, initiative: Any = None) -> None:
+        if row.get("original_work_id") == work_id:
+            role_counts["original"] += 1
+            other_doi, other_title, direction = row.get("report_doi"), row.get("report_title"), "replication_or_reproduction_report"
+        elif row.get("report_work_id") == work_id:
+            role_counts["report"] += 1
+            other_doi, other_title, direction = row.get("original_doi"), row.get("original_title"), "target_original"
+        else:
+            return
+        key = other_doi or f"unidentified:{direction}"
+        entry = linked.setdefault(key, {
+            "doi": other_doi, "title": other_title, "direction": direction,
+            "source_record_counts": Counter(), "source_outcomes": {},
+            "sample_sizes": [], "initiatives": set(),
+        })
+        entry["source_record_counts"][source] += 1
+        if outcome:
+            raw = str(outcome).strip()
+            source_outcomes[source][raw] += 1
+            entry["source_outcomes"].setdefault(source, Counter())[raw] += 1
+        n = _number(sample_size)
+        if n is not None and n >= 0:
+            entry["sample_sizes"].append(n)
+        if initiative:
+            entry["initiatives"].add(str(initiative))
+            initiatives[str(initiative)] += 1
+
+    for row in relationships:
+        add_linked(row, "FLoRA", row.get("outcome_replication") or row.get("outcome"))
+    for row in effects:
+        if row.get("description"):
+            claims[str(row["description"]).strip()] += 1
+        add_linked(row, "FReD", row.get("reported_success"), row.get("report_n"))
+    for row in observatory:
+        if row.get("description"):
+            claims[str(row["description"]).strip()] += 1
+        add_linked(row, "Observatory", row.get("result"), row.get("report_n"), row.get("initiative_tag"))
+
+    linked_rows = []
+    disagreements = []
+    for entry in linked.values():
+        sample_sizes = entry.pop("sample_sizes")
+        entry["source_record_counts"] = dict(entry["source_record_counts"])
+        entry["source_outcomes"] = {source: dict(counts) for source, counts in entry["source_outcomes"].items()}
+        entry["initiatives"] = sorted(entry["initiatives"])
+        entry["sample_size_summary"] = ({
+            "rows_with_n": len(sample_sizes), "minimum": min(sample_sizes),
+            "maximum": max(sample_sizes), "sum_across_rows": sum(sample_sizes),
+        } if sample_sizes else None)
+        canonical = {
+            _canonical_outcome(outcome)
+            for counts in entry["source_outcomes"].values() for outcome in counts
+            if _canonical_outcome(outcome)
+        }
+        if len(canonical) > 1:
+            disagreements.append({
+                "doi": entry["doi"], "title": entry["title"],
+                "canonical_outcomes": sorted(canonical),
+                "source_outcomes": entry["source_outcomes"],
+            })
+        linked_rows.append(entry)
+    linked_rows.sort(key=lambda item: (item["direction"], item.get("doi") or ""))
+
+    computation = [r["outcome_computation"] for r in relationships if r.get("outcome_computation")]
+    robustness = [r["outcome_robustness"] for r in relationships if r.get("outcome_robustness")]
+    overlap = [e["author_overlap_pct"] for e in effects if e.get("author_overlap_pct")]
+    prereg = [v for e in effects for v in (e.get("original_preregistration"), e.get("report_preregistration")) if v]
+    original_reports = {e["doi"] for e in linked_rows if e["direction"] == "replication_or_reproduction_report" and e["doi"]}
+    dimensions = [
+        {"name": "Replication evidence", "status": "available" if linked_rows else "not_available",
+         "summary": f"{len(original_reports)} distinct linked report DOI(s); {len(relationships) + len(effects) + len(observatory)} source rows."},
+        {"name": "Computational reproducibility", "status": "available" if computation else "not_available",
+         "summary": ", ".join(map(str, computation)) if computation else "No computational-reproduction outcome is loaded for this DOI."},
+        {"name": "Analytical robustness", "status": "available" if robustness else "not_available",
+         "summary": ", ".join(map(str, robustness)) if robustness else "No robustness outcome is loaded for this DOI."},
+        {"name": "Team independence", "status": "available" if overlap else "not_available",
+         "summary": f"Author-overlap values: {', '.join(map(str, overlap))}%" if overlap else "No effect-level author-overlap measure is loaded for this DOI."},
+        {"name": "Transparency", "status": "available" if prereg else "not_available",
+         "summary": f"{len(prereg)} preregistration link(s) in FReD." if prereg else "No preregistration field is populated for this DOI in FReD."},
+        {"name": "Integrity annotations", "status": "not_integrated",
+         "summary": "PubPeer, Retraction Watch, and Evidence Guide assertions are not yet joined to this dossier."},
+    ]
+    data_gaps = []
+    if not authors:
+        data_gaps.append("Author and publication-time affiliation metadata have not yet been resolved for this DOI.")
+    if not effects:
+        data_gaps.append("No FReD effect_uid is linked; the available effect/lab rows come from the Observatory snapshot.")
+    if work.get("metadata_status") != "openalex-resolved":
+        data_gaps.append("OpenAlex enrichment is pending for this DOI.")
+
+    return {
+        "roles": dict(role_counts),
+        "claim_or_effect_labels": [{"label": label, "records": count} for label, count in claims.most_common(8)],
+        "linked_works": linked_rows,
+        "distinct_linked_report_dois": len(original_reports),
+        "source_outcomes": {source: dict(counts) for source, counts in source_outcomes.items()},
+        "outcome_disagreements": disagreements,
+        "initiatives": dict(initiatives),
+        "dimensions": dimensions,
+        "data_gaps": data_gaps,
+        "interpretation_warning": "These are source-described records and outcomes, not an overall verdict or rigor score.",
+    }
+
+
 class LighthouseStore:
     def __init__(self, path: Path | str):
         self.path = Path(path)
@@ -609,8 +758,10 @@ class LighthouseStore:
             attach_crosswalk(conn, rels, "relationship_id")
             attach_crosswalk(conn, effects, "effect_uid")
             attach_crosswalk(conn, observatory, "record_id")
-            return {"entity": dict(work), "authors": authors, "relationships": rels,
+            work_dict = dict(work)
+            return {"entity": work_dict, "authors": authors, "relationships": rels,
                     "effects": effects, "observatory_records": observatory,
+                    "evidence_summary": paper_evidence_summary(work_dict, authors, rels, effects, observatory),
                     "assertions": assertions,
                     "denominator": len(rels),
                     "denominators": {"flora_relationships": len(rels),
@@ -773,12 +924,25 @@ class LighthouseStore:
             return rows_as_dicts(conn.execute(
                 "SELECT * FROM validation_events WHERE entity_id = ? ORDER BY event_id", (entity_id,)))
 
-    def search(self, query: str, limit: int = 12) -> dict[str, list[dict[str, Any]]]:
+    def search(self, query: str, limit: int = 12) -> dict[str, Any]:
         if not self.available or len(query.strip()) < 2:
-            return {"works": [], "persons": [], "organizations": []}
-        pattern = f"%{query.strip().lower()}%"
+            return {"works": [], "persons": [], "organizations": [], "exact_match": None}
+        raw = query.strip()
+        normalized = normalize_doi(raw)
+        if re.match(r"^https?://(?:dx\.)?doi\.org/?$", raw, re.I):
+            return {"works": [], "persons": [], "organizations": [], "exact_match": None,
+                    "input_error": "That is only the DOI resolver address. Paste the complete URL, including 10.xxxx/…"}
+        search_text = normalized or raw.lower()
+        pattern = f"%{search_text}%"
         with closing(connect(self.path)) as conn:
+            exact = None
+            if normalized:
+                row = conn.execute(
+                    "SELECT doi, title, publication_year FROM works WHERE doi = ?", (normalized,)
+                ).fetchone()
+                exact = dict(row) if row else None
             return {
+                "exact_match": exact,
                 "works": rows_as_dicts(conn.execute(
                     "SELECT doi, title, publication_year FROM works WHERE lower(title) LIKE ? OR lower(doi) LIKE ? LIMIT ?",
                     (pattern, pattern, limit),

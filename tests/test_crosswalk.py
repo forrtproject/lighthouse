@@ -249,6 +249,11 @@ class DossierApiTests(unittest.TestCase):
     def test_paper_dossier_exposes_coverage_and_crosswalk(self):
         body = self.client.get("/api/dossier/paper/10.1/manylabs").get_json()
         self.assertIn("coverage", body)
+        self.assertIn("evidence_summary", body)
+        self.assertEqual(body["evidence_summary"]["distinct_linked_report_dois"], 0)
+        self.assertEqual(len(body["evidence_summary"]["linked_works"]), 1)
+        self.assertGreater(body["evidence_summary"]["roles"]["report"], 0)
+        self.assertTrue(body["evidence_summary"]["dimensions"])
         self.assertEqual(body["coverage"]["unique_effect_level_units"]["count"], 5)
         self.assertTrue(all("crosswalk" in r for r in body["observatory_records"]))
         self.assertTrue(any("not additive" in w for w in body["coverage"]["warnings"]))

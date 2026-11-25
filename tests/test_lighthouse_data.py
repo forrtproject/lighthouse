@@ -10,6 +10,7 @@ from lighthouse_data import LighthouseStore, init_db, normalize_doi
 class LighthouseDataTests(unittest.TestCase):
     def test_normalize_doi(self):
         self.assertEqual(normalize_doi("https://doi.org/10.1000/ABC"), "10.1000/abc")
+        self.assertEqual(normalize_doi("https://doi.org/10.1000/ABC?utm_source=test#x"), "10.1000/abc")
         self.assertIsNone(normalize_doi("not a doi"))
 
     def test_multilevel_dossiers(self):
@@ -47,6 +48,10 @@ class LighthouseDataTests(unittest.TestCase):
             self.assertEqual(store.person("A1")["denominator"], 1)
             self.assertEqual(store.person("A1")["denominators"]["fred_effects"], 1)
             self.assertEqual(store.organization("I1")["denominator"], 1)
+
+            exact = store.search("https://doi.org/10.1/a")
+            self.assertEqual(exact["exact_match"]["doi"], "10.1/a")
+            self.assertIn("complete URL", store.search("https://doi.org/")["input_error"])
 
     def test_fred_effect_uid_and_doi_links_are_preserved(self):
         with tempfile.TemporaryDirectory() as directory:
