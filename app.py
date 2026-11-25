@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import markdown
 
-from flask import Blueprint, Flask, jsonify, render_template, request
+from flask import Blueprint, Flask, Response, jsonify, render_template, request
 
 from lighthouse_data import LighthouseStore
 
@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 DATA_PATH = Path(__file__).parent / "data" / "data.json"
 LIGHTHOUSE_DB_PATH = Path(__file__).parent / "data" / "lighthouse_mvp.sqlite"
 ISSUE_REPORT_PATH = Path(__file__).parent / "data" / "issue_reports" / "issue_reports.jsonl"
+ALTMETRIC_IDENTIFIERS_PATH = Path(__file__).parent / "data" / "exports" / "altmetric_identifiers.txt"
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +349,14 @@ def dossier_overview():
 @api_bp.get("/dossier/search")
 def dossier_search():
     return jsonify(_lighthouse_store().search(request.args.get("q", "")))
+
+
+@api_bp.get("/exports/altmetric-identifiers")
+def altmetric_identifiers_export():
+    """Identifier list prepared for Altmetric Explorer's bulk-search box."""
+    if not ALTMETRIC_IDENTIFIERS_PATH.exists():
+        return jsonify({"error": "Run scripts/export_altmetric_identifiers.py first"}), 404
+    return Response(ALTMETRIC_IDENTIFIERS_PATH.read_text(encoding="utf-8"), mimetype="text/plain")
 
 
 @api_bp.get("/dossier/paper/<path:doi>")
