@@ -356,7 +356,12 @@ def altmetric_identifiers_export():
     """Identifier list prepared for Altmetric Explorer's bulk-search box."""
     if not ALTMETRIC_IDENTIFIERS_PATH.exists():
         return jsonify({"error": "Run scripts/export_altmetric_identifiers.py first"}), 404
-    return Response(ALTMETRIC_IDENTIFIERS_PATH.read_text(encoding="utf-8"), mimetype="text/plain")
+    response = Response(ALTMETRIC_IDENTIFIERS_PATH.read_text(encoding="utf-8"), mimetype="text/plain")
+    # Allow the signed-in Explorer page to load this public identifier list
+    # locally for its bulk-search textarea. No credentials or result data cross
+    # this boundary.
+    response.headers["Access-Control-Allow-Origin"] = "https://www.altmetric.com"
+    return response
 
 
 @api_bp.get("/dossier/paper/<path:doi>")
