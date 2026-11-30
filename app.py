@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 from collections import defaultdict
 from pathlib import Path
 import markdown
@@ -20,7 +21,45 @@ from flask import Blueprint, Flask, jsonify, render_template, request
 
 logger = logging.getLogger(__name__)
 
-DATA_PATH = Path(__file__).parent / "data" / "data.json"
+DATA_PATH = Path(__file__).parent / "data" / "lighthouse.db"
+
+
+# ---------------------------------------------------------------------------
+# Loading from the Lighthouse database (db/schema.sql)
+# ---------------------------------------------------------------------------
+
+def load_database(path: Path) -> dict[str, list[dict]]:
+    """Read effects, papers and Wikipedia links from the database's v_classic_* views.
+
+    The views return the same record shape the site has always used, so the rest
+    of the app is unchanged. The file is opened read-only.
+    """
+    if not path.exists():
+        raise FileNotFoundError(f"{path} not found. Build it with: python db/build.py")
+    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        effects = [
+            {"id": r["id"], "name": r["name"], "discipline": r["discipline"], "sub_discipline": r["sub_discipline"],
+             "field": r["field"], "description": r["description"] or "", "status": r["status"],
+             "clusters": json.loads(r["clusters_json"])}
+            for r in con.execute("SELECT * FROM v_classic_effect ORDER BY sort_key")
+        ]
+        papers = [
+            {"effect_name": r["effect_name"], "effect_id": r["effect_id"], "title": r["title"], "doi": r["doi"] or "",
+             "year": r["year"], "apa": r["apa"] or "", "classification": r["classification"], "summary": r["summary"] or "",
+             "retracted": bool(r["retracted"]), "retraction_doi": r["retraction_doi"],
+             "retraction_date": r["retraction_date"], "retraction_pubmed_id": r["retraction_pubmed_id"], "type": "paper"}
+            for r in con.execute("SELECT * FROM v_classic_paper ORDER BY sort_effect, sort_position")
+        ]
+        wikis = [
+            {"effect_id": r["effect_id"], "name": r["name"], "title": r["title"], "snippet": "", "year": r["year"],
+             "validation": r["validation"], "url": r["url"], "type": "wiki"}
+            for r in con.execute("SELECT * FROM v_classic_wiki ORDER BY sort_effect, sort_position")
+        ]
+    finally:
+        con.close()
+    return {"effects": effects, "papers": papers, "wikis": wikis}
 
 
 # ---------------------------------------------------------------------------
@@ -28,11 +67,10 @@ DATA_PATH = Path(__file__).parent / "data" / "data.json"
 # ---------------------------------------------------------------------------
 
 class DataStore:
-    """Loads data.json once and builds O(1) lookup indexes."""
+    """Loads the database once and builds O(1) lookup indexes."""
 
     def __init__(self, path: Path) -> None:
-        with open(path, encoding="utf-8") as fh:
-            raw = json.load(fh)
+        raw = load_database(path)
 
         self.effects: list[dict] = raw["effects"]
         self.papers: list[dict] = raw["papers"]

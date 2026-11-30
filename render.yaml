@@ -8,6 +8,7 @@ services:
       pip install uv
       uv sync --frozen
       uv run python import_xlsx.py FORRT_Lighthouse_Data.xlsx --retractions-csv data/retraction_watch.csv
+      uv run python db/build.py
     startCommand: sh start.sh
     envVars:
       - key: PYTHON_VERSION

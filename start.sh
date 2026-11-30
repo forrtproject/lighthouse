@@ -8,5 +8,12 @@ if [ ! -f data/data.json ]; then
   uv run python import_xlsx.py FORRT_Lighthouse_Data.xlsx --retractions-csv data/retraction_watch.csv
 fi
 
+# The app reads the Lighthouse database (db/schema.sql), built from the import above.
+# Rebuild it when missing, or when the import is newer than the database.
+if [ ! -f data/lighthouse.db ] || [ data/data.json -nt data/lighthouse.db ]; then
+  echo "Building data/lighthouse.db..."
+  uv run python db/build.py
+fi
+
 echo "Starting server..."
 exec uv run gunicorn app:app --bind "0.0.0.0:${PORT:-10000}" --workers 2
