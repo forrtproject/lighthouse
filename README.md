@@ -34,7 +34,9 @@ lighthouse/
 ├── import_xlsx.py          # Script to convert Excel data → data/data.json
 ├── db/
 │   ├── schema.sql          # The Lighthouse database (SQLite, 3NF), shared with the beta
+│   ├── STRUCTURE.md        # Every table, column and view, with a diagram
 │   ├── build.py            # data/data.json → data/lighthouse.db (+ data quality report)
+│   ├── ingest.py           # Fetch open metadata on request (OpenAlex, Crossref, ...); licence-checked
 │   ├── erase.py            # Remove an entry for compliance reasons, and keep it out of later builds
 │   └── test_db.py          # Schema constraint tests and a round trip against the current data
 ├── data/

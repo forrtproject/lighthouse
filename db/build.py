@@ -20,6 +20,7 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import load_flora as load_flora_mod  # noqa: E402
+from load_enrichment import Enricher, add_notice, iso_date, load_notices  # noqa: E402
 from suppression import SUPPRESSION_PATH, Suppressions, normalise_doi, work_keys  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,7 +45,8 @@ def most_common(values: list) -> object:
 
 
 def build(data_path: Path, out_path: Path, flora_dir: Path | None = None, fred_path: Path | None = None,
-          flora_csv: Path | None = None, suppressions: Suppressions | None = None) -> dict:
+          flora_csv: Path | None = None, suppressions: Suppressions | None = None, raw_dir: Path | None = None,
+          notices_csv: Path | None = None) -> dict:
     raw = json.loads(data_path.read_text(encoding="utf-8"))
     effects, papers, wikis = raw["effects"], raw["papers"], raw["wikis"]
     report: dict[str, list] = defaultdict(list)
@@ -137,14 +139,8 @@ def build(data_path: Path, out_path: Path, flora_dir: Path | None = None, fred_p
             retracted = [r for r in rows if r.get("retracted")]
             if retracted:
                 r = retracted[0]
-                doi = normalise_doi(r.get("retraction_doi"))
-                pmid = str(r["retraction_pubmed_id"]) if r.get("retraction_pubmed_id") else None
-                notice = None
-                if doi or pmid:
-                    con.execute("INSERT OR IGNORE INTO notice_publication (doi, pmid) VALUES (?,?)", (doi, pmid))
-                    notice = con.execute("SELECT notice_publication_id FROM notice_publication WHERE doi = ? OR pmid = ?", (doi, pmid)).fetchone()[0]
-                con.execute("INSERT INTO integrity_notice (work_id, kind, notice_date, notice_publication_id, source_dataset_id) VALUES (?,?,?,?,?)",
-                            (work_id[key], "retraction", r.get("retraction_date"), notice, rw_src))
+                add_notice(con, work_id[key], "retraction", iso_date(r.get("retraction_date")), normalise_doi(r.get("retraction_doi")),
+                           str(r["retraction_pubmed_id"]) if r.get("retraction_pubmed_id") else None, rw_src)
 
         # Effect ↔ work links, with role, summary and the curator's order on the link
         next_pos: Counter = Counter()
@@ -226,6 +222,12 @@ def build(data_path: Path, out_path: Path, flora_dir: Path | None = None, fred_p
                     con, load_flora_mod.read_rows(fred_path, missing), sha256(fred_path), alias, report, suppressions)
         fit = load_flora_mod.cross_check(con)
 
+    with con:
+        if notices_csv and notices_csv.exists():
+            sources["Integrity notices"] = load_notices(con, notices_csv, rw_src)
+        if raw_dir:
+            sources.update(Enricher(con, raw_dir, suppressions, report).load())
+
     # Last, because FLoRA and FReD can replace a sheet title or year.
     with con:
         for record, p, role in sheet_records:
@@ -242,7 +244,8 @@ def build(data_path: Path, out_path: Path, flora_dir: Path | None = None, fred_p
         "research_field", "discipline", "subdiscipline", "cluster", "effect", "effect_cluster",
         "work", "effect_work", "integrity_notice", "wikipedia_article", "effect_wikipedia",
         "replication_link", "replication_outcome", "claim", "claim_replication", "claim_replication_estimate", "estimate",
-        "keyword", "work_practice", "byline_author", "work_reference", "venue", "source_record", "source_value")}
+        "keyword", "author", "authorship", "institution", "raw_affiliation", "work_topic", "work_citation_count", "citation",
+        "wikipedia_pageview", "work_practice", "byline_author", "work_reference", "venue", "source_record", "source_value")}
     con.execute("PRAGMA optimize")
     con.close()
     return {"counts": counts, "input": {"effects": len(effects), "papers": len(papers), "wikis": len(wikis), **sources},
@@ -342,7 +345,7 @@ def main() -> None:
     ap.add_argument("--lighthouse-only", action="store_true", help="skip FLoRA and FReD")
     args = ap.parse_args()
     result = build(args.data, args.out, None if args.lighthouse_only else args.flora_dir, args.fred, args.flora,
-                   Suppressions(args.suppressions))
+                   Suppressions(args.suppressions), None if args.lighthouse_only else ROOT / "data" / "raw", ROOT / "data" / "retraction_watch.csv")
     write_report(result, args.report)
     print(f"Built {args.out} from {args.data}")
     for t, n in result["counts"].items():

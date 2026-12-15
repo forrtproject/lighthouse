@@ -1,0 +1,233 @@
+{
+  "Lighthouse sheet": {
+    "status": "open",
+    "licence": "FORRT's own data",
+    "terms_url": null,
+    "checked_on": "2026-12-15",
+    "gives": "Effects, their papers and Wikipedia links",
+    "attribution": "FORRT Lighthouse",
+    "personal_data": false,
+    "requires_contact": false,
+    "note": null
+  },
+  "FLoRA": {
+    "status": "open",
+    "licence": "CC BY 4.0",
+    "terms_url": "https://github.com/forrtproject/flora-explorer",
+    "checked_on": "2026-12-15",
+    "gives": "Replication and reproduction pairs with outcomes",
+    "attribution": "FORRT Library of Replication Attempts (FLoRA), CC BY 4.0",
+    "personal_data": true,
+    "requires_contact": false,
+    "note": "The licence is declared in flora-explorer; the flora-validation repository that serves the file declares none. Its abstract column is not stored: abstracts belong to publishers or authors."
+  },
+  "FReD": {
+    "status": "open",
+    "licence": "CC BY 4.0",
+    "terms_url": "https://zenodo.org/records/24475962",
+    "checked_on": "2026-12-15",
+    "gives": "Findings, estimates and verdicts",
+    "attribution": "FORRT Replication Database (FReD), CC BY 4.0",
+    "personal_data": true,
+    "requires_contact": false,
+    "note": null
+  },
+  "Retraction Watch (via Crossref)": {
+    "status": "open",
+    "licence": "CC0",
+    "terms_url": "https://www.crossref.org/documentation/retrieve-metadata/rest-api/rest-api-metadata-license-information/",
+    "checked_on": "2026-12-15",
+    "gives": "Retractions, corrections, concerns and reinstatements",
+    "attribution": "Retraction Watch Database, Crossref",
+    "personal_data": false,
+    "requires_contact": false,
+    "note": null
+  },
+  "OpenAlex": {
+    "status": "open",
+    "licence": "CC0",
+    "terms_url": "https://help.openalex.org/api/authentication/",
+    "checked_on": "2026-12-15",
+    "gives": "Authors, affiliations, topics, citation counts, open access status",
+    "attribution": "OpenAlex",
+    "personal_data": true,
+    "requires_contact": false,
+    "note": "Abstracts are never requested. Set OPENALEX_API_KEY (free) for regular use."
+  },
+  "Crossref": {
+    "status": "open",
+    "licence": "Facts, no copyright claimed",
+    "terms_url": "https://www.crossref.org/documentation/retrieve-metadata/rest-api/rest-api-metadata-license-information/",
+    "checked_on": "2026-12-15",
+    "gives": "Type, journal and publisher for papers OpenAlex lacks",
+    "attribution": "Crossref",
+    "personal_data": false,
+    "requires_contact": false,
+    "note": "Abstracts are copyrighted and never requested."
+  },
+  "DataCite": {
+    "status": "open",
+    "licence": "CC0",
+    "terms_url": "https://support.datacite.org/docs/datacite-data-file-use-policy",
+    "checked_on": "2026-12-15",
+    "gives": "The same for preprints and OSF records Crossref lacks",
+    "attribution": "DataCite",
+    "personal_data": false,
+    "requires_contact": false,
+    "note": "Only type, publisher and language are kept."
+  },
+  "ROR": {
+    "status": "open",
+    "licence": "CC0",
+    "terms_url": "https://ror.readme.io/docs/data-dump",
+    "checked_on": "2026-12-15",
+    "gives": "City, country and coordinates of institutions",
+    "attribution": "Research Organization Registry (ROR)",
+    "personal_data": false,
+    "requires_contact": false,
+    "note": null
+  },
+  "Wikimedia pageviews": {
+    "status": "open",
+    "licence": "CC0",
+    "terms_url": "https://doc.wikimedia.org/generated-data-platform/aqs/analytics-api/documentation/access-policy.html",
+    "checked_on": "2026-12-15",
+    "gives": "Yearly views of the linked Wikipedia articles",
+    "attribution": "Wikimedia Foundation",
+    "personal_data": false,
+    "requires_contact": true,
+    "note": "Wikimedia asks automated clients for contact details, so set LIGHTHOUSE_CONTACT."
+  },
+  "OpenCitations": {
+    "status": "not_needed",
+    "licence": "CC0",
+    "terms_url": "https://opencitations.net/querying",
+    "checked_on": "2026-12-15",
+    "gives": "Individual citations",
+    "attribution": null,
+    "personal_data": false,
+    "requires_contact": false,
+    "note": "Allowed, but OpenAlex already supplies citations between covered papers."
+  },
+  "Metascience Observatory": {
+    "status": "unclear",
+    "licence": null,
+    "terms_url": "https://github.com/The-Metascience-Observatory/metascience-observatory-website",
+    "checked_on": "2026-12-15",
+    "gives": "More replication records",
+    "attribution": null,
+    "personal_data": false,
+    "requires_contact": false,
+    "note": "build_lighthouse_mvp.py labels it CC BY 4.0, but no licence was found in the repository or on the site. Ask the Observatory to confirm in writing. See PERMISSION_REQUESTS.md."
+  },
+  "SCORE": {
+    "status": "unclear",
+    "licence": null,
+    "terms_url": "https://osf.io/dtzx4/",
+    "checked_on": "2026-12-15",
+    "gives": "Predicted replicability and replication results",
+    "attribution": null,
+    "personal_data": false,
+    "requires_contact": false,
+    "note": "The documentation project on OSF is CC0. Confirm with COS that this covers the data files before opening it. See PERMISSION_REQUESTS.md."
+  },
+  "Registered Reports list": {
+    "status": "unclear",
+    "licence": null,
+    "terms_url": "https://www.zotero.org/groups/5937153",
+    "checked_on": "2026-12-15",
+    "gives": "Which papers are Registered Reports",
+    "attribution": null,
+    "personal_data": false,
+    "requires_contact": false,
+    "note": "Kept by FORRT members in a Zotero group without a licence. The maintainers can settle this by adding one. See PERMISSION_REQUESTS.md."
+  },
+  "ORCID": {
+    "status": "permission",
+    "licence": "Public API: non-commercial. Annual file: CC0",
+    "terms_url": "https://info.orcid.org/public-client-terms-of-service/",
+    "checked_on": "2026-12-15",
+    "gives": "Employment history",
+    "attribution": null,
+    "personal_data": true,
+    "requires_contact": false,
+    "note": "API credentials are personal to an individual and continuous polling is forbidden. Employment histories are profiles of people: do a privacy assessment first."
+  },
+  "OSF": {
+    "status": "permission",
+    "licence": "Set per project by its owner",
+    "terms_url": "https://github.com/CenterForOpenScience/cos.io/blob/master/TERMS_OF_USE.md",
+    "checked_on": "2026-12-15",
+    "gives": "Registrations, data and code links",
+    "attribution": null,
+    "personal_data": false,
+    "requires_contact": false,
+    "note": "Each project's own licence has to be checked. FReD already supplies preregistration links."
+  },
+  "Unpaywall": {
+    "status": "not_needed",
+    "licence": "Not confirmed",
+    "terms_url": "https://www.unpaywall.org/legal/terms-of-service",
+    "checked_on": "2026-12-15",
+    "gives": "Open access status",
+    "attribution": null,
+    "personal_data": false,
+    "requires_contact": false,
+    "note": "OpenAlex supplies the same status under CC0."
+  },
+  "Semantic Scholar": {
+    "status": "permission",
+    "licence": "API licence: non-commercial, internal research use",
+    "terms_url": "https://api.semanticscholar.org/license",
+    "checked_on": "2026-12-15",
+    "gives": "Citation contexts",
+    "attribution": null,
+    "personal_data": false,
+    "requires_contact": false,
+    "note": "The licence forbids sharing the data with third parties, so it cannot appear on a public site without AI2's written agreement. See PERMISSION_REQUESTS.md."
+  },
+  "Altmetric": {
+    "status": "permission",
+    "licence": "Internal, non-commercial research only",
+    "terms_url": "https://www.altmetric.com/solutions/free-tools/terms-of-use/",
+    "checked_on": "2026-12-15",
+    "gives": "News, policy and social attention",
+    "attribution": null,
+    "personal_data": false,
+    "requires_contact": false,
+    "note": "Free access excludes non-internal use, such as public display. Needs an agreement that names this site. See PERMISSION_REQUESTS.md."
+  },
+  "scite": {
+    "status": "permission",
+    "licence": "Not confirmed",
+    "terms_url": "https://scite.ai/terms",
+    "checked_on": "2026-12-15",
+    "gives": "Supporting and contrasting citations",
+    "attribution": null,
+    "personal_data": false,
+    "requires_contact": false,
+    "note": "Terms restrict reuse of classification results. Needs a licence. See PERMISSION_REQUESTS.md."
+  },
+  "PubPeer": {
+    "status": "permission",
+    "licence": "No terms found",
+    "terms_url": "https://pubpeer.com/static/faq",
+    "checked_on": "2026-12-15",
+    "gives": "Post-publication comments",
+    "attribution": null,
+    "personal_data": true,
+    "requires_contact": false,
+    "note": "Comments belong to their authors and can be defamatory or identify people. Needs a data agreement. See PERMISSION_REQUESTS.md."
+  },
+  "I4R, BITSS and Evidence Guide": {
+    "status": "permission",
+    "licence": null,
+    "terms_url": null,
+    "checked_on": "2026-12-15",
+    "gives": "Further replication and evidence records",
+    "attribution": null,
+    "personal_data": false,
+    "requires_contact": false,
+    "note": "Not assessed: no dataset has been chosen. Partnerships, per the handover document. See PERMISSION_REQUESTS.md."
+  }
+}

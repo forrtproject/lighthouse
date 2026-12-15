@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from collections import Counter
 from pathlib import Path
 
@@ -15,7 +16,9 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 from build import DEFAULT_FLORA_DIR, DEFAULT_FRED, RELEASED_FLORA, RELEASED_FRED, build, normalise_doi  # noqa: E402
 from erase import NotFound, erase  # noqa: E402
-from load_flora import DERIVED_COLUMNS, clean, looks_like_label, merge_titles, read_rows, to_float  # noqa: E402
+from load_flora import COPYRIGHTED_COLUMNS, DERIVED_COLUMNS, clean, looks_like_label, merge_titles, read_rows, to_float  # noqa: E402
+from ingest import Cache, fetch, fetch_by_doi, plan  # noqa: E402
+from register import REGISTER, NotAllowed, require_open  # noqa: E402
 from suppression import Suppressions  # noqa: E402
 
 SCHEMA = (HERE / "schema.sql").read_text(encoding="utf-8")
@@ -53,6 +56,18 @@ class ConstraintTests(unittest.TestCase):
     def rejects(self, sql: str, params: tuple = ()):
         with self.assertRaises(sqlite3.IntegrityError, msg=sql):
             self.con.execute(sql, params)
+
+    def test_structure_document_matches_the_schema(self):
+        rows = {}
+        for line in (HERE / "STRUCTURE.md").read_text(encoding="utf-8").splitlines():
+            if line.startswith("| `"):
+                name, *cells = (x.strip() for x in line.strip("|").split("|"))
+                rows[name.strip("`")] = [c.split(" → ")[0].strip("*") for c in cells[-1].split(", ")]
+        objects = dict(self.con.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'"))
+        self.assertEqual(set(rows), set(objects))
+        for name, kind in objects.items():
+            if kind == "table":
+                self.assertEqual(rows[name], [r[1] for r in self.con.execute(f"PRAGMA table_xinfo({name})")], name)
 
     def test_foreign_keys_enforced(self):
         self.rejects("INSERT INTO effect (slug, name, subdiscipline_id) VALUES ('e2', 'x', 999)")
@@ -296,7 +311,7 @@ class BuiltWithFlora(unittest.TestCase):
         for path in (self.flora, self.fred):
             for row in read_rows(path, {"", "na"}) if path.exists() else []:
                 for k, x in row.items():
-                    if x and k not in converted | DERIVED_COLUMNS and clean(x, {"nan", "none", "null", "n/a", "#n/a"}) and x not in held:
+                    if x and k not in converted | DERIVED_COLUMNS | COPYRIGHTED_COLUMNS and clean(x, {"nan", "none", "null", "n/a", "#n/a"}) and x not in held:
                         if to_float(x) not in numbers:
                             lost.add((k, x[:60]))
         self.assertEqual(lost, set())
@@ -343,7 +358,7 @@ class SmallSources(unittest.TestCase):
             "missing_markers": ["NA"], "replication": [category("successful"), category("failed"), category("unrecognised")],
             "computational": [category("reproduced")], "robustness": [category("robust")]}))
         a = {"doi_o": "10.1234/A", "title_o": "Paper about alpha", "author_o": people(("Yara", "Zed"), ("Ann", "Ames")), "year_o": "2001",
-             "journal_o": "J Alpha", "volume_o": "12"}
+             "journal_o": "J Alpha", "volume_o": "12", "abstract_r": "Copyrighted abstract"}
         b = {"doi_r": "10.1234/b", "title_r": "Beta tests alpha", "author_r": people(("Bo", "Beck")), "year_r": "2010", "journal_r": "J Beta"}
         c = {"doi_r": "10.1234/c", "title_r": "Paper about gamma", "author_r": people(("Cy", "Cole"), ("Yara", "Zed")), "year_r": "2012", "journal_r": "J Beta"}
         self.csv("flora.csv", [
@@ -366,7 +381,8 @@ class SmallSources(unittest.TestCase):
             w.writerows(rows)
 
     def build(self, name):
-        build(self.dir / "data.json", self.dir / name, self.dir, self.dir / "fred.csv", None, Suppressions(self.suppressions))
+        build(self.dir / "data.json", self.dir / name, self.dir, self.dir / "fred.csv", None, Suppressions(self.suppressions),
+              self.dir / "raw", self.dir / "notices.csv")
         return self.dir / name
 
     def query(self, sql, *params, db=None):
@@ -377,7 +393,7 @@ class SmallSources(unittest.TestCase):
             con.close()
 
     def erase(self, kind, apply=True, **args):
-        return erase(self.db, Suppressions(self.suppressions), kind, apply, **{"reason": "test", "reference": None, **args})
+        return erase(self.db, Suppressions(self.suppressions), kind, apply, self.dir / "raw", **{"reason": "test", "reference": None, **args})
 
     def content(self, db):
         """Table contents without surrogate keys, to compare an erased database with a rebuilt one."""
@@ -476,6 +492,93 @@ class SmallSources(unittest.TestCase):
         self.erase("effect", slug="e1")
         self.assertEqual(self.query("SELECT count(*) FROM work WHERE doi = '10.1234/a'"), [(1,)])   # still an original in FLoRA
         self.assert_gone("Undated note", "wiki/One")
+
+
+def openalex_record(doi, n, people, cites=()):
+    uni = {"id": "https://openalex.org/I1", "display_name": "Uni One", "ror": "https://ror.org/1", "country_code": "DE", "type": "education"}
+    level = lambda i, name: {"id": f"https://openalex.org/x/{i}", "display_name": name}  # noqa: E731
+    return {"id": f"https://openalex.org/W{n}", "doi": f"https://doi.org/{doi}", "ids": {}, "type": "article", "language": "en", "cited_by_count": 100,
+            "open_access": {"oa_status": "green", "oa_url": "https://x.org/1"}, "biblio": {"volume": "99", "first_page": "1", "last_page": "9"},
+            "primary_location": {"source": {"id": f"https://openalex.org/S{n}", "display_name": "J Alpha" if n == 1 else "J Beta", "issn_l": f"1111-111{n}", "host_organization_name": "Pub"}},
+            "counts_by_year": [{"year": 2025, "cited_by_count": 4}], "referenced_works": [f"https://openalex.org/W{c}" for c in cites],
+            "topics": [{"id": "https://openalex.org/T5", "display_name": "Topic", "score": 0.9, "subfield": level(3, "Sub"), "field": level(2, "Field"), "domain": level(1, "Domain")}],
+            "authorships": [{"author": {"id": f"https://openalex.org/A{i}", "display_name": name, "orcid": None}, "raw_author_name": name, "institutions": [uni],
+                             "affiliations": [{"raw_affiliation_string": f"Lab of {name}, Uni One", "institution_ids": [uni["id"]]}]} for i, name in people]}
+
+
+class Ingestion(SmallSources):
+    """Runs every SmallSources test again on an enriched database, plus the ones below. No test uses the network."""
+
+    def setUp(self):
+        super().setUp()
+        raw = self.dir / "raw"
+        Cache(raw, "openalex").append({
+            "10.1234/a": openalex_record("10.1234/a", 1, [(1, "Yara Zed"), (2, "Ann Ames")]),
+            "10.1234/c": openalex_record("10.1234/c", 3, [(3, "Cy Cole"), (1, "Yara Zed")], cites=[1, 77]), "10.1234/b": None})
+        Cache(raw, "crossref").append({"10.1234/b": {"DOI": "10.1234/b", "type": "journal-article", "volume": "5", "publisher": "Pub B", "container-title": ["J Beta"]}})
+        Cache(raw, "ror").append({"https://ror.org/1": {"locations": [{"geonames_details": {"name": "Halle", "country_code": "DE", "country_name": "Germany", "lat": 51.5, "lng": 12.0}}]}})
+        Cache(raw, "pageviews").append({"https://en.wikipedia.org/wiki/One": {"2024": 10, "2025": 20}})
+        with (self.dir / "notices.csv").open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["OriginalPaperDOI", "RetractionDOI", "RetractionDate", "RetractionPubMedID", "RetractionNature"])
+            w.writerow(["10.1234/A", "10.1234/notice", "2/3/2020 0:00", "0", "Retraction"])
+            w.writerow(["10.1234/c", "10.1234/n1", "1/1/2020 0:00", "0", "Retraction"])
+            w.writerow(["10.1234/c", "10.1234/n2", "1/1/2021 0:00", "0", "Reinstatement"])
+        self.db = self.build("enriched.db")
+
+    def test_open_metadata_fills_gaps_only(self):
+        self.assertEqual(self.query("SELECT doi, volume, oa_status, work_type FROM work WHERE doi IS NOT NULL ORDER BY doi"),
+                         [("10.1234/a", "12", "green", "article"), ("10.1234/b", "5", None, "journal-article"), ("10.1234/c", "99", "green", "article")])
+        self.assertEqual(self.query("SELECT v.institution_name, v.country_iso2, i.city FROM v_organisation v JOIN institution i USING (organisation_id)"), [("Uni One", "DE", "Halle")])
+        self.assertEqual(self.query("SELECT v.name, p.name FROM venue v LEFT JOIN publisher p USING (publisher_id) ORDER BY 1"), [("J Alpha", "Pub"), ("J Beta", "Pub")])
+        self.assertEqual(self.query("SELECT count(*) FROM citation"), [(1,)])
+        self.assertEqual(self.query("SELECT sum(views) FROM wikipedia_pageview"), [(30,)])
+
+    def test_retraction_dates_and_reinstatement(self):
+        self.assertEqual(self.query("SELECT doi, retracted, retraction_date, retraction_doi FROM v_classic_paper WHERE doi IS NOT NULL ORDER BY doi"),
+                         [("10.1234/a", 1, "3 February 2020", "10.1234/notice"), ("10.1234/c", 0, None, None)])
+
+    def test_abstracts_are_never_stored(self):
+        self.assertNotIn(b"Copyrighted abstract", self.db.read_bytes())
+
+    def test_erased_author_keeps_the_order_and_leaves_the_cache(self):
+        self.erase("author", names=["Yara Zed"], orcids=[])
+        order = "SELECT w.doi, a.display_name, v.author_position FROM v_authorship v JOIN author a USING (author_id) JOIN work w USING (work_id) ORDER BY 1, author_order"
+        expected = [("10.1234/a", "(erased)", "first"), ("10.1234/a", "Ann Ames", "last"), ("10.1234/c", "Cy Cole", "first"), ("10.1234/c", "(erased)", "last")]
+        self.assertEqual(self.query(order), expected)
+        self.assert_gone("Yara", "Zed")
+        self.assertEqual(self.query(order, db=self.dir / "rebuilt.db"), expected)
+        self.assertNotIn("Yara", (self.dir / "raw" / "openalex.jsonl").read_text())
+
+    def test_erased_work_leaves_the_cache(self):
+        self.erase("work", identifier="10.1234/a")
+        self.assertNotIn("10.1234/a", Cache(self.dir / "raw", "openalex").read())
+
+    def test_only_open_sources_can_be_fetched_or_loaded(self):
+        for name, entry in REGISTER.items():
+            if entry["status"] == "open":
+                self.assertTrue(entry["licence"] and entry["attribution"], name)
+            else:
+                self.assertTrue(entry["note"], name)
+                self.assertRaises(NotAllowed, require_open, name)
+        self.assertRaises(NotAllowed, require_open, "Unlisted source")
+
+    def test_pageviews_need_a_contact(self):
+        with mock.patch.dict("os.environ", clear=True), self.assertRaisesRegex(NotAllowed, "LIGHTHOUSE_CONTACT"):
+            fetch("pageviews", self.db, self.dir / "raw", Suppressions())
+
+    def test_fetch_asks_once_and_ignores_other_dois(self):
+        asked = []
+
+        def batch(dois):
+            asked.extend(dois)
+            return [openalex_record("10.1234/x", 1, []), openalex_record("10.9999/other", 2, [])]
+        cache = Cache(self.dir / "new", "openalex")
+        for _ in range(2):
+            fetch_by_doi("Test", ["10.1234/x", "10.1234/y", "10.1234/odd,doi"], batch, cache, Suppressions(), pause=0)
+        self.assertEqual(asked, ["10.1234/x", "10.1234/y"])
+        self.assertEqual({k: bool(r) for k, r in cache.read().items()}, {"10.1234/x": True, "10.1234/y": False})
+        self.assertEqual(plan(self.db, self.dir / "raw", Suppressions())["openalex"], 0)
 
 
 if __name__ == "__main__":

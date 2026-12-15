@@ -17,6 +17,8 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ingest import purge_caches  # noqa: E402
+from load_enrichment import ERASED  # noqa: E402
 from load_flora import NAME_COLUMNS  # noqa: E402
 from suppression import SUPPRESSION_PATH, Suppressions, author_keys, name_key, normalise_doi, orcid_id, record_key, work_keys  # noqa: E402
 
@@ -79,7 +81,7 @@ def delete_records(con, records: set[int], works: set[int] = frozenset(), effect
     delete_ids(con, "replication_link", "replication_link_id", links, "replication_link_id NOT IN (SELECT replication_link_id FROM replication_link_source)")
     delete_ids(con, "work", "work_id", neighbours, UNUSED_WORK)
     for table, user in (("venue", "work"), ("keyword", "claim_keyword"), ("wikipedia_article", "effect_wikipedia"),
-                        ("notice_publication", "integrity_notice")):
+                        ("notice_publication", "integrity_notice"), ("raw_affiliation", "authorship_affiliation")):
         key = f"{table}_id"
         con.execute(f"DELETE FROM {table} WHERE {key} NOT IN (SELECT {key} FROM {user} WHERE {key} IS NOT NULL)")
 
@@ -172,6 +174,8 @@ def erase_author(con, suppressions: Suppressions, names: list[str], orcids: list
     works = {r[0] for r in lines}
     affiliations = set()
     for a in people:
+        if openalex_id := con.execute("SELECT openalex_id FROM author WHERE author_id = ?", (a,)).fetchone()[0]:
+            wanted.add(f"openalex:{openalex_id}")
         works |= ids(con, "SELECT work_id FROM authorship WHERE author_id = ?", (a,))
         affiliations |= ids(con, "SELECT raw_affiliation_id FROM authorship_affiliation WHERE author_id = ?", (a,))
     records = set()
@@ -183,6 +187,14 @@ def erase_author(con, suppressions: Suppressions, names: list[str], orcids: list
                     "WHERE work_id = ? AND source_dataset_id = ? AND position = ?", [r[:3] for r in lines])
     delete_ids(con, "work_reference", "work_id", works)
     con.executemany("DELETE FROM source_value WHERE source_record_id = ? AND field = ?", [(r, f) for r in records for f in NAME_COLUMNS])
+    for a in people:
+        names = [*names, *(n for (n,) in con.execute("SELECT display_name FROM author WHERE author_id = ? UNION SELECT name FROM author_name_variant WHERE author_id = ?", (a, a)))]
+        con.execute("DELETE FROM authorship_affiliation WHERE author_id = ?", (a,))
+        con.execute("DELETE FROM credit_role WHERE author_id = ?", (a,))
+        # One nameless author per paper: the order of the others stays right, and the papers are not linked to each other.
+        for (work,) in con.execute("SELECT work_id FROM authorship WHERE author_id = ?", (a,)).fetchall():
+            placeholder = con.execute("INSERT INTO author (display_name) VALUES (?)", (ERASED,)).lastrowid
+            con.execute("UPDATE authorship SET author_id = ? WHERE work_id = ? AND author_id = ?", (placeholder, work, a))
     delete_ids(con, "author", "author_id", people)
     delete_ids(con, "raw_affiliation", "raw_affiliation_id", affiliations,
                "raw_affiliation_id NOT IN (SELECT raw_affiliation_id FROM authorship_affiliation)")
@@ -194,7 +206,8 @@ def similar_names(con, terms: list[str]) -> list[tuple[str, int]]:
     """Remaining names with an erased author's last name and initial: possibly the same person."""
     wanted = {(t.split()[-1].casefold(), t[0].casefold()) for t in terms if len(t.split()) > 1}
     rows = con.execute("SELECT trim(coalesce(given_name, '') || ' ' || family_name), family_name, count(*) FROM byline_author "
-                       "WHERE family_name IS NOT NULL GROUP BY 1, 2 ORDER BY 1").fetchall()
+                       "WHERE family_name IS NOT NULL GROUP BY 1, 2 UNION ALL "
+                       "SELECT display_name, display_name, count(*) FROM author GROUP BY 1 ORDER BY 1").fetchall()
     return [(name, n) for name, family, n in rows if (family.split()[-1:] or [""])[0].casefold() in {f for f, i in wanted if name[:1].casefold() == i}]
 
 
@@ -232,7 +245,7 @@ def files_mentioning(terms: list[str], database: Path) -> list[Path]:
     return out
 
 
-def erase(database: Path, suppressions: Suppressions, kind: str, apply: bool, **args) -> dict:
+def erase(database: Path, suppressions: Suppressions, kind: str, apply: bool, raw: Path | None = None, **args) -> dict:
     con = connect(database)
     con.isolation_level = None
     try:
@@ -259,6 +272,8 @@ def erase(database: Path, suppressions: Suppressions, kind: str, apply: bool, **
         if apply:
             con.execute("VACUUM")
             con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if raw:
+                purge_caches(raw, suppressions)
     finally:
         con.close()
     return {"deleted": {t: before[t] - after[t] for t in before if before[t] != after[t]}, "names": names, "similar": similar, "mentions": left, "terms": terms}
@@ -286,7 +301,7 @@ def main() -> None:
     if not database.exists():
         ap.error(f"{database} does not exist; run db/build.py first")
     try:
-        result = erase(database, Suppressions(path), kind, apply, **args)
+        result = erase(database, Suppressions(path), kind, apply, ROOT / "data" / "raw", **args)
     except NotFound as e:
         sys.exit(f"Nothing erased: {e}")
     print("Erased:" if apply else "Would erase (nothing changed yet; add --apply):")

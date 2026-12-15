@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from register import require_open
 from suppression import Suppressions, author_keys, normalise_doi, orcid_id, record_key, work_keys
 
 DIMENSION_COLUMNS = {
@@ -22,11 +23,13 @@ DIMENSION_COLUMNS = {
 }
 # Source column (without its _o/_r suffix) → work column.
 WORK_COLUMNS = {"title": "title", "year": "publication_year", "volume": "volume", "issue": "issue", "pages": "pages",
-                "language": "language", "url": "url", "oa_url": "oa_url", "oa_work_id": "openalex_id", "abstract": "abstract"}
+                "language": "language", "url": "url", "oa_url": "oa_url", "oa_work_id": "openalex_id"}
 REFERENCE_COLUMNS = {"apa_ref": "apa", "bibtex_ref": "bibtex", "ref": "apa", "bibtex": "bibtex"}
 NAME_COLUMNS = {f"{c}_{side}" for c in ("author", *REFERENCE_COLUMNS) for side in "or"} | {"apa"}
 # Derived from other columns, or hashes of them, so never stored.
 DERIVED_COLUMNS = {"author_overlap_pct", "id_md5", "doi_o_hash", "doi_r_hash"}
+# Copyright of publishers or authors, so neither stored nor kept as a leftover.
+COPYRIGHTED_COLUMNS = {"abstract_o", "abstract_r"}
 P_COMPARATOR = {"l (<)": "<", "<": "<", "e (=)": "=", '"="': "=", "=": "=", "g (>)": ">", ">": ">",
                 "ge (>=)": ">=", "le (<=)": "<=", "<=": "<=", ">=": ">="}
 STANDARDISED = {"d": 1, "g": 1, "r": 1, "etasq": 1, "etasq (partial)": 1, "beta (std)": 1, "r-squared": 1, "or": 0,
@@ -214,7 +217,8 @@ def parse_authors(text: str | None) -> list[tuple]:
 
 
 def add_source(con, name: str, version: str | None, url: str | None) -> int:
-    con.execute("INSERT OR IGNORE INTO source (name, url) VALUES (?,?)", (name, url))
+    terms = require_open(name)
+    con.execute("INSERT OR IGNORE INTO source (name, url, licence, attribution) VALUES (?,?,?,?)", (name, url, terms["licence"], terms["attribution"]))
     return con.execute(
         "INSERT INTO source_dataset (source_id, version, retrieved_at) SELECT source_id, ?, ? FROM source WHERE name = ?",
         (version, datetime.now(timezone.utc).isoformat(timespec="seconds"), name)).lastrowid
@@ -236,7 +240,7 @@ def store_leftovers(con, record_id: int, raw: dict, stored: dict) -> None:
     """Keep every source cell that cannot be read back from the modelled tables."""
     con.executemany("INSERT INTO source_value (source_record_id, field, value) VALUES (?,?,?)",
                     [(record_id, k, str(x)) for k, x in raw.items()
-                     if x is not None and k not in DERIVED_COLUMNS and not (stored.get(k) is True or same(str(x), stored.get(k)))])
+                     if x is not None and k not in DERIVED_COLUMNS | COPYRIGHTED_COLUMNS and not (stored.get(k) is True or same(str(x), stored.get(k)))])
 
 
 def read_rows(path: Path, missing: set[str]) -> list[dict]:

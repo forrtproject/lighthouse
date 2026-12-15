@@ -21,7 +21,8 @@ CREATE TABLE source (
   source_id         INTEGER PRIMARY KEY,
   name              TEXT NOT NULL UNIQUE,       -- e.g. 'Lighthouse sheet', 'FLoRA', 'Retraction Watch'
   url               TEXT,
-  licence           TEXT
+  licence           TEXT,
+  attribution       TEXT                        -- credit line to publish with the data
 ) STRICT;
 
 CREATE TABLE source_dataset (                   -- one imported version of a source
@@ -183,7 +184,6 @@ CREATE TABLE work (
   issue             TEXT,
   pages             TEXT,
   language          TEXT,
-  abstract          TEXT,
   url               TEXT,                       -- landing page; the only identifier some replications have
   oa_url            TEXT,
   oa_status         TEXT CHECK (oa_status IN ('gold','green','hybrid','bronze','diamond','closed')),
@@ -252,6 +252,14 @@ CREATE TABLE raw_affiliation_match (
   CHECK ((method = 'unassigned') = (organisation_id IS NULL))
 ) STRICT;
 
+-- Institutions a source reads in an affiliation string; a string can name several.
+CREATE TABLE raw_affiliation_institution (
+  raw_affiliation_id INTEGER NOT NULL REFERENCES raw_affiliation ON DELETE CASCADE,
+  organisation_id   INTEGER NOT NULL REFERENCES institution ON DELETE CASCADE,
+  source_dataset_id INTEGER NOT NULL REFERENCES source_dataset,
+  PRIMARY KEY (raw_affiliation_id, organisation_id, source_dataset_id)
+) STRICT, WITHOUT ROWID;
+
 -- OpenAlex topic hierarchy: domain ← field ← subfield ← topic.
 CREATE TABLE topic_domain   (topic_domain_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE) STRICT;
 CREATE TABLE topic_field    (topic_field_id INTEGER PRIMARY KEY, topic_domain_id INTEGER NOT NULL REFERENCES topic_domain, name TEXT NOT NULL UNIQUE) STRICT;
@@ -280,6 +288,13 @@ CREATE TABLE work_citation_count (
   citations         INTEGER NOT NULL CHECK (citations >= 0),
   source_dataset_id INTEGER NOT NULL REFERENCES source_dataset,
   PRIMARY KEY (work_id, year, source_dataset_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE work_citation_total (              -- not the sum of the yearly counts, which cover recent years only
+  work_id           INTEGER NOT NULL REFERENCES work ON DELETE CASCADE,
+  source_dataset_id INTEGER NOT NULL REFERENCES source_dataset,
+  citations         INTEGER NOT NULL CHECK (citations >= 0),
+  PRIMARY KEY (work_id, source_dataset_id)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE citation (
@@ -336,6 +351,14 @@ CREATE TABLE wikipedia_article (
   title             TEXT NOT NULL,
   created_year      INTEGER
 ) STRICT;
+
+CREATE TABLE wikipedia_pageview (
+  wikipedia_article_id INTEGER NOT NULL REFERENCES wikipedia_article ON DELETE CASCADE,
+  year              INTEGER NOT NULL,
+  views             INTEGER NOT NULL CHECK (views >= 0),
+  source_dataset_id INTEGER NOT NULL REFERENCES source_dataset,
+  PRIMARY KEY (wikipedia_article_id, year, source_dataset_id)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE effect_wikipedia (
   effect_id         INTEGER NOT NULL REFERENCES effect ON DELETE CASCADE,
@@ -494,7 +517,7 @@ CREATE TABLE integrity_notice (
   integrity_notice_id INTEGER PRIMARY KEY,
   work_id           INTEGER NOT NULL REFERENCES work ON DELETE CASCADE,
   kind              TEXT NOT NULL CHECK (kind IN ('retraction','expression_of_concern','correction','reinstatement')),
-  notice_date       TEXT,
+  notice_date       TEXT CHECK (notice_date IS NULL OR notice_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
   notice_publication_id INTEGER REFERENCES notice_publication,   -- one notice can cover several works
   source_dataset_id INTEGER REFERENCES source_dataset,
   UNIQUE (work_id, kind, notice_date)
@@ -645,6 +668,7 @@ CREATE INDEX ix_institution_country   ON institution (country_iso2);
 CREATE INDEX ix_authorship_author     ON authorship (author_id);
 CREATE INDEX ix_author_aff_org        ON author_affiliation (organisation_id);
 CREATE INDEX ix_auth_aff_raw          ON authorship_affiliation (raw_affiliation_id);
+CREATE INDEX ix_raw_institution_org   ON raw_affiliation_institution (organisation_id);
 CREATE INDEX ix_raw_match_org         ON raw_affiliation_match (organisation_id);
 CREATE INDEX ix_work_venue            ON work (venue_id);
 CREATE INDEX ix_work_year             ON work (publication_year);
@@ -695,7 +719,7 @@ FROM authorship a;
 -- Most serious integrity notice per work (retraction > concern > correction).
 CREATE VIEW v_work_integrity AS
 SELECT work_id,
-       max(kind = 'retraction')            AS is_retracted,
+       max(kind = 'retraction') AND NOT max(kind = 'reinstatement') AS is_retracted,
        max(kind = 'expression_of_concern') AS has_concern,
        sum(kind = 'correction')            AS corrections
 FROM integrity_notice GROUP BY work_id;
@@ -759,13 +783,15 @@ SELECT ef.effect_id AS sort_effect, ew.position AS sort_position,
        w.title, w.doi, w.publication_year AS year, a.text AS apa,
        ew.role AS classification, ew.summary,
        coalesce(i.is_retracted, 0) AS retracted,
-       p.doi AS retraction_doi, r.notice_date AS retraction_date, p.pmid AS retraction_pubmed_id
+       p.doi AS retraction_doi, CAST(substr(r.notice_date, 9) AS INTEGER) || ' ' || trim(substr('January  February March    April    May      June     July     August   SeptemberOctober  November December ',
+         CAST(substr(r.notice_date, 6, 2) AS INTEGER) * 9 - 8, 9)) || ' ' || substr(r.notice_date, 1, 4) AS retraction_date, p.pmid AS retraction_pubmed_id
 FROM effect_work ew
 JOIN effect ef USING (effect_id)
 JOIN work w USING (work_id)
 LEFT JOIN work_reference a ON a.work_id = ew.work_id AND a.source_dataset_id = ew.source_dataset_id AND a.format = 'apa'
 LEFT JOIN v_work_integrity i ON i.work_id = w.work_id
-LEFT JOIN integrity_notice r ON r.work_id = w.work_id AND r.kind = 'retraction'
+LEFT JOIN integrity_notice r ON i.is_retracted AND r.integrity_notice_id = (
+  SELECT min(integrity_notice_id) FROM integrity_notice n WHERE n.work_id = w.work_id AND n.kind = 'retraction')
 LEFT JOIN notice_publication p USING (notice_publication_id);
 
 CREATE VIEW v_classic_wiki AS

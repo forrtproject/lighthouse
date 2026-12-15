@@ -2,7 +2,8 @@
 
 One SQLite database, `data/lighthouse.db`, serves **both** the current Flask site and
 the beta. The schema is in third normal form (3NF) and lives in
-[`schema.sql`](schema.sql).
+[`schema.sql`](schema.sql). Every table, column and view is described in
+[`STRUCTURE.md`](STRUCTURE.md).
 
 ```sh
 python db/build.py                   # Lighthouse, plus FLoRA and FReD when their folders sit next to this repo
@@ -80,7 +81,8 @@ Decisions:
 - **An estimate is stored once**, even when several records compare against it.
 - **No source value is dropped.** Whatever has no column, cannot be parsed, or lost to a
   better source goes to `source_value`, under its record and original column name. The
-  exceptions are FLoRA's hash columns and the author overlap percentage, which is derived.
+  exceptions are FLoRA's hash columns, the author overlap percentage, which is derived, and
+  abstracts, which are copyrighted.
 - **Each work exists once across all sources.** A work is matched by DOI, then by title
   and year, then by URL. If sources disagree on a title, the higher-ranked source wins
   (Lighthouse sheet, then FReD, then FLoRA), with these exceptions:
@@ -112,6 +114,40 @@ improved titles, plus 2 years, on 131 effect pages.
 only has to return rows with the same column names; matching, provenance, leftovers and
 the suppression list then apply unchanged.
 
+## Ingesting other sources
+
+```sh
+python db/ingest.py list             # every source, its licence and whether it may be used
+python db/ingest.py plan             # how many requests a full run would send
+python db/ingest.py fetch openalex   # or crossref, datacite, ror, pageviews, all
+python db/build.py                   # loads whatever has been fetched
+```
+
+Nothing is fetched unless someone runs `fetch`. Builds, deployments and page requests never do.
+
+1. **Licence check.** `source_register.json` records each source's licence, terms and credit
+   line. Only sources marked `open` can be fetched or loaded; anything else stops with the reason.
+2. **Fetch.** Answers go to `data/raw/<source>.jsonl`. A run that stops can be resumed, and
+   `--refresh` starts over. Each source is asked only for papers the earlier ones did not know.
+3. **Build.** The loaders fill empty fields only. Titles, years and curated values are not
+   overwritten. Erased papers and people are skipped.
+
+| Variable | Use |
+|---|---|
+| `OPENALEX_API_KEY` | Free key from OpenAlex. Without one the daily allowance is small |
+| `LIGHTHOUSE_CONTACT` | A project page or address sent with each request. Required for Wikimedia pageviews, optional elsewhere |
+
+To add a source: check its terms, add it to the register, then write a fetcher in `ingest.py`
+and a loader in `load_enrichment.py`. Draft emails for sources that need permission are in
+[`PERMISSION_REQUESTS.md`](../PERMISSION_REQUESTS.md).
+
+Still the project's responsibility:
+- **Privacy.** OpenAlex, FLoRA and FReD contain names, ORCID iDs and affiliations. These are
+  personal data even when public. Before author pages go live, the project needs a documented
+  legal basis, a privacy notice and a contact for objections.
+- **Credit.** CC BY sources must be credited on the site. `source.attribution` holds the text.
+- **Abstracts.** They belong to publishers or authors, so they are neither requested nor stored.
+
 ## Erasing an entry
 
 ```sh
@@ -135,7 +171,7 @@ be recovered from it. Afterwards:
 1. **Commit `db/suppressions.json`.** Every build reads it and skips the erased entries.
    Without it, the next deployment imports them again.
 2. **Restart the site**, which holds its data in memory.
-3. **Review what the command lists.** It names similar author names, free text such as
+3. **Review what the command lists.** Fetched files in `data/raw/*.jsonl` are cleaned too. It names similar author names, free text such as
    abstracts and quotes that still mention the entry, and other files that contain it. It
    changes none of those.
 
@@ -156,7 +192,7 @@ Limits:
 | `source`, `source_dataset`, `source_record`, `source_value` | Every import | **Loaded** (6,798 records) |
 | `work`, `work_reference`, `effect_work`, `effect_work_source` | Lighthouse sheet, FLoRA, FReD; later enriched from Crossref and OpenAlex | **Loaded** (6,604 works, 1,311 of them from the sheet) |
 | `wikipedia_article`, `effect_wikipedia` | Lighthouse sheet; Wikimedia API | **Loaded** |
-| `integrity_notice`, `notice_publication` | Retraction Watch via Crossref, which covers retractions, corrections and expressions of concern | **Loaded** (retractions on Lighthouse papers) |
+| `integrity_notice`, `notice_publication` | Retraction Watch via Crossref, which covers retractions, corrections and expressions of concern | **Loaded** (all notice types, for every covered paper) |
 | `outcome_dimension`, `outcome_category`, `outcome_alias` | FLoRA's `outcome_vocabulary.json` | **Loaded** |
 | `replication_link`, `replication_link_source`, `replication_outcome` | FLoRA and FReD | **Loaded** (3,238 pairs) |
 | `claim`, `keyword`, `claim_keyword`, `claim_replication`, `claim_replication_estimate`, `estimate`, `estimate_type` | FReD | **Loaded** (1,806 findings, 4,200 estimates) |
@@ -164,11 +200,12 @@ Limits:
 | `byline_author`, `venue` | FLoRA and FReD author and journal text, until OpenAlex replaces them | **Loaded** |
 | `replicability_prediction` | SCORE (COS, OSF) | Loader next |
 | `work_practice`, `work_practice_evidence` | FReD preregistration links (loaded, 306 papers); Registered Reports list, OSF Registries, Unpaywall, full-text detection | Partly loaded |
-| `author`, `author_name_variant`, `authorship`, `credit_role` | OpenAlex, ORCID | Planned |
-| `organisation`, `institution`, `department`, `country` | ROR; departments derived from `raw_affiliation` | Planned |
-| `raw_affiliation`, `authorship_affiliation`, `raw_affiliation_match` | OpenAlex raw affiliation strings, plus the parser in `beta/web/src/lib/departments.ts` | Planned |
+| `author`, `author_name_variant`, `authorship`, `credit_role` | OpenAlex, ORCID | Pipeline ready, not fetched; `credit_role` planned |
+| `organisation`, `institution`, `department`, `country` | ROR; departments derived from `raw_affiliation` | Pipeline ready, not fetched; `department` planned |
+| `wikipedia_pageview` | Wikimedia | Pipeline ready, not fetched |
+| `raw_affiliation`, `authorship_affiliation`, `raw_affiliation_institution`, `raw_affiliation_match` | OpenAlex raw affiliation strings, plus the parser in `beta/web/src/lib/departments.ts` | Planned |
 | `author_affiliation` | ORCID employment records | Planned |
-| `venue`, `publisher`, `topic*`, `work_topic`, `work_citation_count`, `citation` | OpenAlex | Planned |
+| `venue`, `publisher`, `topic*`, `work_topic`, `work_citation_count`, `work_citation_total`, `citation` | OpenAlex | Pipeline ready, not fetched |
 | `citation_stance` | scite (licensed), or our classifier on Semantic Scholar citation contexts | Decision pending |
 | `attention_count` | Altmetric researcher access, Wikimedia | Decision pending |
 | `pubpeer_comment*` | PubPeer, by data agreement; coding by us | Decision pending |
