@@ -322,6 +322,7 @@ def run(
             'year': int(row['year']) if pd.notna(row.get('year')) else None,
             'validation': str(row.get('validation','')).strip() if pd.notna(row.get('validation')) else '',
             'url': str(row.get('wiki_url','')).strip() if pd.notna(row.get('wiki_url')) else '',
+            'pageid': int(row['wiki_pageid']) if pd.notna(row.get('wiki_pageid')) else None,
             "type": "wiki",
         })
     print(f"Parsed {len(wikis)} Wikipedia entries from {xlsx_path}")

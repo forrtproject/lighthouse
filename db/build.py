@@ -2,10 +2,6 @@
 
     python db/build.py [--data data/data.json] [--out data/lighthouse.db]
 
-Today the input is data/data.json, produced by import_xlsx.py from the
-Lighthouse sheet and the Retraction Watch dump. Later loaders (FLoRA, FReD,
-OpenAlex, ROR, ...) add to the same database; see db/README.md.
-
 The current data repeats each paper on every effect it belongs to, so the same
 DOI can carry different titles or years in different rows. The loader keeps one
 work per DOI (or per title+year when there is no DOI), picks the most common
@@ -16,7 +12,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 import sqlite3
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -25,23 +20,19 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import load_flora as load_flora_mod  # noqa: E402
+from suppression import SUPPRESSION_PATH, Suppressions, normalise_doi, work_keys  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = Path(__file__).resolve().parent / "schema.sql"
 # FLoRA and FReD live in sibling repositories; both are optional inputs.
 DEFAULT_FLORA_DIR = ROOT.parent / "flora-explorer" / "data"
-DEFAULT_FRED_XLSX = ROOT.parent / "FReD-data" / "output" / "FReD.xlsx"
+DEFAULT_FRED = ROOT.parent / "FReD-data" / "output" / "FReD.xlsx"
+# The published releases that build_lighthouse_mvp.py downloads: newer, with stable ids. Preferred when present.
+RELEASED_FLORA = ROOT / "data" / "raw" / "flora.csv"
+RELEASED_FRED = ROOT / "data" / "raw" / "fred.csv"
 
-DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$")
 RELEVANCE = {"effect article": "effect_article", "more general article": "more_general", "non-related": "non_related"}
 ROLES = {"foundational", "replication", "reproduction", "critique", "meta_analysis", "commentary", "other"}
-
-
-def normalise_doi(value: object) -> str | None:
-    """Same rule as the site: strip resolver prefixes, lower-case, reject non-DOIs."""
-    s = str(value or "").strip()
-    s = re.sub(r"^https?://(dx\.)?doi\.org/", "", s, flags=re.I).strip().lower()
-    return s if DOI_RE.match(s) else None
 
 
 def sha256(path: Path) -> str:
@@ -52,29 +43,40 @@ def most_common(values: list) -> object:
     return Counter(values).most_common(1)[0][0]
 
 
-def build(data_path: Path, out_path: Path, flora_dir: Path | None = None, fred_xlsx: Path | None = None) -> dict:
+def build(data_path: Path, out_path: Path, flora_dir: Path | None = None, fred_path: Path | None = None,
+          flora_csv: Path | None = None, suppressions: Suppressions | None = None) -> dict:
     raw = json.loads(data_path.read_text(encoding="utf-8"))
     effects, papers, wikis = raw["effects"], raw["papers"], raw["wikis"]
     report: dict[str, list] = defaultdict(list)
+    suppressions = suppressions or Suppressions()
+
+    def shown(row: dict, id_field: str) -> bool:
+        return not suppressions.blocks("effect", [row[id_field]])
+
+    def paper_keys(p: dict) -> list[str]:
+        return work_keys(p.get("doi"), p.get("title"), p.get("year"), None)
+
+    effects = [e for e in effects if shown(e, "id")]
+    wikis = [w for w in wikis if shown(w, "effect_id")]
+    papers = [{**p, "row": i} for i, p in enumerate(papers, start=1)]
+    papers = [p for p in papers if shown(p, "effect_id") and not suppressions.blocks("work", paper_keys(p))]
+    for p in papers:
+        if suppressions.blocks("references", paper_keys(p)):
+            p["apa"] = ""
 
     if out_path.exists():
         out_path.unlink()
     con = sqlite3.connect(out_path)
     con.execute("PRAGMA foreign_keys = ON")
     con.executescript(SCHEMA.read_text(encoding="utf-8"))
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     with con:  # one transaction: all or nothing
         # Provenance
         xlsx = ROOT / "FORRT_Lighthouse_Data.xlsx"
-        sheet_src = con.execute(
-            "INSERT INTO source_dataset (name, version, url, licence, retrieved_at) VALUES (?,?,?,?,?)",
-            ("Lighthouse sheet", sha256(xlsx) if xlsx.exists() else sha256(data_path), None, None, now)).lastrowid
+        sheet_src = load_flora_mod.add_source(con, "Lighthouse sheet", sha256(xlsx) if xlsx.exists() else sha256(data_path), None)
         rw = ROOT / "data" / "retraction_watch.csv"
-        rw_src = con.execute(
-            "INSERT INTO source_dataset (name, version, url, licence, retrieved_at) VALUES (?,?,?,?,?)",
-            ("Retraction Watch (via Crossref)", sha256(rw) if rw.exists() else None,
-             "https://gitlab.com/crossref/retraction-watch-data", None, now)).lastrowid
+        rw_src = load_flora_mod.add_source(con, "Retraction Watch (via Crossref)", sha256(rw) if rw.exists() else None,
+                                           "https://gitlab.com/crossref/retraction-watch-data")
 
         # Taxonomy: field ← discipline ← subdiscipline; clusters per discipline
         field_id, disc_id, sub_id, clus_id = {}, {}, {}, {}
@@ -125,20 +127,28 @@ def build(data_path: Path, out_path: Path, flora_dir: Path | None = None, fred_x
             if key[0] == "title":
                 report["works_without_doi"].append({"title": title, "year": year, "supplied_doi": rows[0].get("doi")})
             work_id[key] = con.execute(
-                "INSERT INTO work (doi, title, publication_year, citation_text, source_dataset_id) VALUES (?,?,?,?,?)",
-                (key[1] if key[0] == "doi" else None, title, year, most_common(apas) if apas else None, sheet_src)).lastrowid
+                "INSERT INTO work (doi, title, publication_year, source_dataset_id) VALUES (?,?,?,?)",
+                (key[1] if key[0] == "doi" else None, title, year, sheet_src)).lastrowid
+            if apas:
+                con.execute("INSERT INTO work_reference (work_id, source_dataset_id, format, text) VALUES (?,?,'apa',?)",
+                            (work_id[key], sheet_src, most_common(apas)))
 
             # Retraction facts were repeated on every row; they describe the work, once.
             retracted = [r for r in rows if r.get("retracted")]
             if retracted:
                 r = retracted[0]
-                con.execute(
-                    "INSERT INTO integrity_notice (work_id, kind, notice_date, notice_doi, pubmed_id, source_dataset_id) VALUES (?,?,?,?,?,?)",
-                    (work_id[key], "retraction", r.get("retraction_date"), normalise_doi(r.get("retraction_doi")),
-                     str(r["retraction_pubmed_id"]) if r.get("retraction_pubmed_id") else None, rw_src))
+                doi = normalise_doi(r.get("retraction_doi"))
+                pmid = str(r["retraction_pubmed_id"]) if r.get("retraction_pubmed_id") else None
+                notice = None
+                if doi or pmid:
+                    con.execute("INSERT OR IGNORE INTO notice_publication (doi, pmid) VALUES (?,?)", (doi, pmid))
+                    notice = con.execute("SELECT notice_publication_id FROM notice_publication WHERE doi = ? OR pmid = ?", (doi, pmid)).fetchone()[0]
+                con.execute("INSERT INTO integrity_notice (work_id, kind, notice_date, notice_publication_id, source_dataset_id) VALUES (?,?,?,?,?)",
+                            (work_id[key], "retraction", r.get("retraction_date"), notice, rw_src))
 
         # Effect ↔ work links, with role, summary and the curator's order on the link
         next_pos: Counter = Counter()
+        sheet_records = []
         for p in papers:
             role = p.get("classification") or "other"
             if role not in ROLES:
@@ -160,6 +170,10 @@ def build(data_path: Path, out_path: Path, flora_dir: Path | None = None, fred_x
                 report["duplicate_links"].append(entry)
                 if (p.get("summary") or "").strip() != kept.strip():
                     report["summary_conflicts"].append({**entry, "kept": kept, "dropped": p.get("summary") or ""})
+            record = load_flora_mod.add_record(con, sheet_src, f"papers_review {p['row']}")
+            con.execute("INSERT INTO effect_work_source (source_record_id, effect_id, work_id, role) VALUES (?,?,?,?)",
+                        (record, effect_id[p["effect_id"]], work_id[work_key(p)], role))
+            sheet_records.append((record, p, role))
 
         # Wikipedia: one article per URL; relevance belongs to the effect ↔ article link
         art_rows: dict[str, list[dict]] = defaultdict(list)
@@ -167,6 +181,8 @@ def build(data_path: Path, out_path: Path, flora_dir: Path | None = None, fred_x
             # Rows with no URL are placeholders, not articles; report them instead of storing them.
             if not (w.get("url") or "").strip():
                 report["wikipedia_without_url"].append({"effect": w["effect_id"], "validation": w.get("validation")})
+                cells = {k: w.get(k) or None for k in ("effect_id", "title", "year", "validation", "pageid")}
+                load_flora_mod.store_leftovers(con, load_flora_mod.add_record(con, sheet_src, f"effects_wikipedia {w['effect_id']}"), cells, {})
                 continue
             art_rows[w["url"]].append(w)
         art_id = {}
@@ -175,8 +191,8 @@ def build(data_path: Path, out_path: Path, flora_dir: Path | None = None, fred_x
             if len(set(titles)) > 1 or len(set(years)) > 1:
                 report["wikipedia_conflicts"].append({"url": url, "titles": sorted(set(titles)), "years": sorted({y for y in years if y})})
             art_id[url] = con.execute(
-                "INSERT INTO wikipedia_article (url, title, created_year) VALUES (?,?,?)",
-                (url, most_common(titles), most_common(years))).lastrowid
+                "INSERT INTO wikipedia_article (url, page_id, title, created_year) VALUES (?,?,?,?)",
+                (url, most_common([r.get("pageid") for r in rows]), most_common(titles), most_common(years))).lastrowid
         wiki_pos: Counter = Counter()
         for w in wikis:
             if w["url"] not in art_id:
@@ -195,18 +211,38 @@ def build(data_path: Path, out_path: Path, flora_dir: Path | None = None, fred_x
     # FLoRA and FReD: optional, loaded when their files are available.
     fit = None
     sources = {}
-    if flora_dir and (flora_dir / "flora.csv").exists() and (flora_dir / "outcome_vocabulary.json").exists():
+    if flora_dir and (flora_dir / "outcome_vocabulary.json").exists() and (flora_csv or flora_dir / "flora.csv").exists():
+        meta = {}
+        if flora_csv is None:
+            flora_csv, meta_path = flora_dir / "flora.csv", flora_dir / "flora_meta.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
         with con:
             alias, missing = load_flora_mod.load_vocabulary(con, flora_dir / "outcome_vocabulary.json")
-            sources["FLoRA rows"] = load_flora_mod.load_flora(con, flora_dir / "flora.csv", flora_dir / "flora_meta.json", alias, missing, report)
-            if fred_xlsx and fred_xlsx.exists():
-                sources["FReD rows"] = load_flora_mod.load_fred(con, fred_xlsx, alias, missing, report)
+            sources["FLoRA rows"] = load_flora_mod.load_flora(
+                con, load_flora_mod.read_rows(flora_csv, missing), meta.get("last_updated") or sha256(flora_csv),
+                meta.get("source_url"), alias, report, suppressions)
+            if fred_path and fred_path.exists():
+                sources["FReD rows"] = load_flora_mod.load_fred(
+                    con, load_flora_mod.read_rows(fred_path, missing), sha256(fred_path), alias, report, suppressions)
         fit = load_flora_mod.cross_check(con)
+
+    # Last, because FLoRA and FReD can replace a sheet title or year.
+    with con:
+        for record, p, role in sheet_records:
+            doi, title, year, apa, summary = con.execute(
+                "SELECT doi, title, year, apa, summary FROM v_classic_paper WHERE effect_id = ? AND classification = ? AND sort_position = "
+                "(SELECT position FROM effect_work WHERE effect_id = ? AND work_id = ? AND role = ?)",
+                (p["effect_id"], role, effect_id[p["effect_id"]], work_id[work_key(p)], role)).fetchone()
+            cells = {k: p.get(k) or None for k in ("doi", "title", "year", "apa", "summary")}
+            load_flora_mod.store_leftovers(con, record, cells, {
+                "doi": bool(doi) and normalise_doi(p.get("doi")) == doi, "title": title, "year": year, "apa": apa, "summary": summary})
+        con.execute("DELETE FROM venue WHERE venue_id NOT IN (SELECT venue_id FROM work WHERE venue_id IS NOT NULL)")
 
     counts = {t: con.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in (
         "research_field", "discipline", "subdiscipline", "cluster", "effect", "effect_cluster",
         "work", "effect_work", "integrity_notice", "wikipedia_article", "effect_wikipedia",
-        "replication_link", "replication_outcome", "claim", "claim_replication", "estimate", "work_practice", "work_byline", "venue")}
+        "replication_link", "replication_outcome", "claim", "claim_replication", "claim_replication_estimate", "estimate",
+        "keyword", "work_practice", "byline_author", "work_reference", "venue", "source_record", "source_value")}
     con.execute("PRAGMA optimize")
     con.close()
     return {"counts": counts, "input": {"effects": len(effects), "papers": len(papers), "wikis": len(wikis), **sources},
@@ -271,9 +307,9 @@ def write_report(result: dict, path: Path) -> None:
                   f"{sum(1 for x in replaced if x.get('year_changed'))} years corrected "
                   f"({kinds['year']} on their own, the rest together with the title). **{len(wrong_doi)} sheet titles name a different paper than their DOI**, "
                   "which suggests a wrong DOI in the sheet (listed below).",
-                  f"- FReD pairs not in FLoRA: **{len(r['fred_pairs_not_in_flora'])}** (the local FReD.xlsx may be older than FLoRA's snapshot). "
+                  f"- FReD pairs not in FLoRA: **{len(r['fred_pairs_not_in_flora'])}** (the two releases can differ in age). "
                   f"Duplicate FLoRA pairs: **{len(r['flora_duplicate_pairs'])}**. Unidentifiable FReD rows: **{len(r['fred_unidentifiable'])}**.",
-                  f"- Outcome values not in FLoRA's vocabulary: **{len(r['flora_unmapped_outcomes']) + len(r['fred_unmapped_outcomes'])}**. "
+                  f"- Outcome values not in FLoRA's vocabulary, stored as 'unrecognised' with the raw value kept: **{len(r['flora_unmapped_outcomes']) + len(r['fred_unmapped_outcomes'])}**. "
                   f"Unreadable p-value comparators: **{len(r['fred_unmapped_p_comparators'])}** "
                   + (f"({', '.join(sorted({x['value'] for x in r['fred_unmapped_p_comparators']}))})" if r['fred_unmapped_p_comparators'] else "") + ".",
                   f"- Remaining title or year disagreements between FLoRA and FReD: **{len(r['cross_source_conflicts'])}**.", ""]
@@ -300,10 +336,13 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=ROOT / "data" / "lighthouse.db")
     ap.add_argument("--report", type=Path, default=ROOT / "data" / "db_build_report.md")
     ap.add_argument("--flora-dir", type=Path, default=DEFAULT_FLORA_DIR, help="folder with flora.csv, outcome_vocabulary.json, flora_meta.json")
-    ap.add_argument("--fred", type=Path, default=DEFAULT_FRED_XLSX, help="FReD.xlsx")
+    ap.add_argument("--flora", type=Path, default=RELEASED_FLORA if RELEASED_FLORA.exists() else None, help="flora.csv, when not the one in --flora-dir")
+    ap.add_argument("--fred", type=Path, default=RELEASED_FRED if RELEASED_FRED.exists() else DEFAULT_FRED, help="fred.csv or FReD.xlsx")
+    ap.add_argument("--suppressions", type=Path, default=SUPPRESSION_PATH, help="erased entries that must not be imported again")
     ap.add_argument("--lighthouse-only", action="store_true", help="skip FLoRA and FReD")
     args = ap.parse_args()
-    result = build(args.data, args.out, None if args.lighthouse_only else args.flora_dir, None if args.lighthouse_only else args.fred)
+    result = build(args.data, args.out, None if args.lighthouse_only else args.flora_dir, args.fred, args.flora,
+                   Suppressions(args.suppressions))
     write_report(result, args.report)
     print(f"Built {args.out} from {args.data}")
     for t, n in result["counts"].items():

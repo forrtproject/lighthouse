@@ -1,14 +1,7 @@
-"""Tests for the Lighthouse database.
-
-    python -m unittest db/test_db.py      (or: python db/test_db.py)
-
-1. The schema's constraints and triggers reject data that would break 3NF or
-   referential integrity.
-2. A database built from data/data.json reproduces what the current site shows,
-   through the v_classic_* views, apart from the documented clean-ups.
-"""
+"""Tests for the Lighthouse database. Run: python db/test_db.py"""
 from __future__ import annotations
 
+import csv
 import json
 import sqlite3
 import sys
@@ -20,8 +13,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
-from build import DEFAULT_FLORA_DIR, DEFAULT_FRED_XLSX, build, normalise_doi  # noqa: E402
-from load_flora import looks_like_label, merge_titles  # noqa: E402
+from build import DEFAULT_FLORA_DIR, DEFAULT_FRED, RELEASED_FLORA, RELEASED_FRED, build, normalise_doi  # noqa: E402
+from erase import NotFound, erase  # noqa: E402
+from load_flora import DERIVED_COLUMNS, clean, looks_like_label, merge_titles, read_rows, to_float  # noqa: E402
+from suppression import Suppressions  # noqa: E402
 
 SCHEMA = (HERE / "schema.sql").read_text(encoding="utf-8")
 DATA = ROOT / "data" / "data.json"
@@ -48,9 +43,9 @@ class ConstraintTests(unittest.TestCase):
         c.execute("INSERT INTO cluster (discipline_id, name) VALUES (2, 'Memory')")
         c.execute("INSERT INTO effect (slug, name, subdiscipline_id) VALUES ('e1', 'Effect one', 1)")
         c.execute("INSERT INTO country (iso2, name) VALUES ('DE', 'Germany')")
-        c.execute("INSERT INTO organisation (kind, name) VALUES ('institution', 'Halden Institute of Technology')")
+        c.execute("INSERT INTO organisation (name) VALUES ('Halden Institute of Technology')")
         c.execute("INSERT INTO institution (organisation_id, country_iso2) VALUES (1, 'DE')")
-        c.execute("INSERT INTO organisation (parent_id, kind, name) VALUES (1, 'department', 'Psychology')")
+        c.execute("INSERT INTO organisation (parent_id, name) VALUES (1, 'Psychology')")
         c.execute("INSERT INTO department (organisation_id, slug) VALUES (2, 'psychology')")
         c.execute("INSERT INTO work (doi, title) VALUES ('10.1/a', 'Paper A')")
         c.execute("INSERT INTO work (doi, title) VALUES ('10.1/b', 'Paper B')")
@@ -76,16 +71,19 @@ class ConstraintTests(unittest.TestCase):
         self.rejects("INSERT INTO effect_cluster VALUES (1, 2, 2)")           # Memory is Cognitive Psychology
 
     def test_institution_root_and_department_child(self):
-        self.rejects("INSERT INTO organisation (kind, name) VALUES ('department', 'Orphan department')")
-        self.rejects("INSERT INTO organisation (parent_id, kind, name) VALUES (1, 'institution', 'Nested institution')")
         self.rejects("INSERT INTO institution (organisation_id) VALUES (2)")  # 2 is a department
+        self.rejects("INSERT INTO department (organisation_id, slug) VALUES (1, 'root')")
+        self.con.execute("INSERT INTO organisation (parent_id, name) VALUES (2, 'Lab inside a department')")
+        self.rejects("INSERT INTO department (organisation_id, slug) VALUES (3, 'lab')")
+        self.assertEqual([r[0] for r in self.con.execute("SELECT kind FROM v_organisation WHERE organisation_id < 3 ORDER BY organisation_id")],
+                         ["institution", "department"])
 
     def test_department_slug_unique_within_institution(self):
-        self.con.execute("INSERT INTO organisation (parent_id, kind, name) VALUES (1, 'department', 'Psychology again')")
+        self.con.execute("INSERT INTO organisation (parent_id, name) VALUES (1, 'Psychology again')")
         self.rejects("INSERT INTO department (organisation_id, slug) VALUES (3, 'psychology')")
         # ...but the same slug is fine at another institution
-        self.con.execute("INSERT INTO organisation (kind, name) VALUES ('institution', 'Other University')")
-        self.con.execute("INSERT INTO organisation (parent_id, kind, name) VALUES (4, 'department', 'Psychology')")
+        self.con.execute("INSERT INTO organisation (name) VALUES ('Other University')")
+        self.con.execute("INSERT INTO organisation (parent_id, name) VALUES (4, 'Psychology')")
         self.con.execute("INSERT INTO department (organisation_id, slug) VALUES (5, 'psychology')")
 
     def test_affiliation_match_method_consistent(self):
@@ -105,12 +103,20 @@ class ConstraintTests(unittest.TestCase):
         c.execute("INSERT INTO outcome_category VALUES ('replication', 'successful', 'Successful', NULL, 1)")
         c.execute("INSERT INTO outcome_category VALUES ('replication', 'failed', 'Failed', NULL, 1)")
         c.execute("INSERT INTO replication_link (original_work_id, replicating_work_id, kind) VALUES (1, 2, 'replication')")
+        c.execute("INSERT INTO source (name) VALUES ('Test source')")
+        c.execute("INSERT INTO source_dataset (source_id, retrieved_at) VALUES (1, '2026-12-15')")
+        for i in (1, 2):
+            c.execute("INSERT INTO source_record (source_dataset_id, record_key) VALUES (1, ?)", (f"r{i}",))
+            c.execute("INSERT INTO replication_link_source VALUES (?, 1)", (i,))
 
     def test_outcomes_must_come_from_the_vocabulary(self):
         self._vocabulary()
-        self.con.execute("INSERT INTO replication_outcome (replication_link_id, dimension, code) VALUES (1, 'replication', 'failed')")
-        self.rejects("INSERT INTO replication_outcome (replication_link_id, dimension, code) VALUES (1, 'replication', 'kind of worked')")
-        self.rejects("INSERT INTO replication_outcome (replication_link_id, dimension, code) VALUES (1, 'replication', 'successful')")  # one verdict per dimension
+        self.con.execute("INSERT INTO replication_outcome (source_record_id, dimension, code) VALUES (1, 'replication', 'failed')")
+        self.rejects("INSERT INTO replication_outcome (source_record_id, dimension, code) VALUES (1, 'replication', 'kind of worked')")
+        self.rejects("INSERT INTO replication_outcome (source_record_id, dimension, code) VALUES (1, 'replication', 'successful')")  # one verdict per dimension
+        self.con.execute("INSERT INTO replication_outcome (source_record_id, dimension, code) VALUES (2, 'replication', 'successful')")
+        self.assertEqual(self.con.execute("SELECT code FROM v_replication_outcome").fetchall(), [("failed",)])   # disagreement kept, first record shown
+        self.assertEqual(self.con.execute("SELECT replications, failed, succeeded FROM v_work_replication").fetchall(), [(1, 1, 0)])
         self.rejects("INSERT INTO outcome_alias VALUES ('replication', 'replicated', 'no-such-code')")
 
     def test_review_status_closed(self):
@@ -124,8 +130,12 @@ class ConstraintTests(unittest.TestCase):
         c.execute("INSERT INTO work (doi, title) VALUES ('10.1/c', 'Paper C')")
         c.execute("INSERT INTO claim (work_id, description) VALUES (1, 'A finding in paper A')")
         c.execute("INSERT INTO claim (work_id, description) VALUES (3, 'A finding in paper C')")
-        c.execute("INSERT INTO claim_replication (claim_id, replication_link_id, code) VALUES (1, 1, 'successful')")
-        self.rejects("INSERT INTO claim_replication (claim_id, replication_link_id, code) VALUES (2, 1, 'successful')")  # C is not the pair's original
+        c.execute("INSERT INTO claim_replication (claim_id, source_record_id, code) VALUES (1, 1, 'successful')")
+        self.rejects("INSERT INTO claim_replication (claim_id, source_record_id, code) VALUES (2, 2, 'successful')")  # C is not the pair's original
+        c.execute("INSERT INTO estimate (claim_id, reported_in_work_id, n) VALUES (1, 1, 50)")
+        c.execute("INSERT INTO estimate (claim_id, reported_in_work_id, n) VALUES (2, 3, 60)")
+        c.execute("INSERT INTO claim_replication_estimate VALUES (1, 1)")
+        self.rejects("INSERT INTO claim_replication_estimate VALUES (1, 2)")
 
     def test_estimates_belong_to_the_claim_or_its_replications(self):
         self._vocabulary()
@@ -252,7 +262,9 @@ class BuiltWithFlora(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         db = Path(cls.tmp.name) / "flora.db"
-        cls.result = build(DATA, db, DEFAULT_FLORA_DIR, DEFAULT_FRED_XLSX if DEFAULT_FRED_XLSX.exists() else None)
+        cls.flora = RELEASED_FLORA if RELEASED_FLORA.exists() else DEFAULT_FLORA_DIR / "flora.csv"
+        cls.fred = RELEASED_FRED if RELEASED_FRED.exists() else DEFAULT_FRED
+        cls.result = build(DATA, db, DEFAULT_FLORA_DIR, cls.fred, cls.flora)
         cls.con = sqlite3.connect(db)
 
     @classmethod
@@ -264,15 +276,39 @@ class BuiltWithFlora(unittest.TestCase):
         self.assertEqual(self.con.execute("PRAGMA integrity_check").fetchone()[0], "ok")
         self.assertEqual(self.con.execute("PRAGMA foreign_key_check").fetchall(), [])
 
-    def test_every_flora_row_accounted_for(self):
-        r = self.result["report"]
-        loaded = self.con.execute("SELECT count(*) FROM replication_link JOIN source_dataset USING (source_dataset_id) WHERE name = 'FLoRA'").fetchone()[0]
-        skipped = sum(len(r.get(k, [])) for k in ("flora_duplicate_pairs", "flora_self_pairs", "flora_unidentifiable", "flora_unknown_type"))
-        self.assertEqual(loaded + skipped, self.result["input"]["FLoRA rows"])
+    def test_every_row_has_a_record(self):
+        for source, path in (("FLoRA", self.flora), ("FReD", self.fred)):
+            if path.exists():
+                n = self.con.execute("SELECT count(*) FROM source_record JOIN source_dataset USING (source_dataset_id) JOIN source USING (source_id) "
+                                     "WHERE name = ?", (source,)).fetchone()[0]
+                self.assertEqual(n, self.result["input"][f"{source} rows"])
 
-    def test_every_outcome_mapped(self):
-        r = self.result["report"]
-        self.assertEqual(r.get("flora_unmapped_outcomes", []) + r.get("fred_unmapped_outcomes", []), [])
+    def test_every_cell_is_stored_somewhere(self):
+        held = set()
+        for (table,) in self.con.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+            for row in self.con.execute(f"SELECT * FROM {table}"):
+                held |= {str(x).strip() for x in row if x is not None}
+        numbers = {to_float(x) for x in held} - {None}
+        # Stored as codes, split into rows, or normalised; checked by the fixture tests below.
+        converted = {"type", "tags", "outcome", "outcome_quote", "outcome_quote_source", "nested_o", "nested_r", "author_o", "author_r", "doi_o", "doi_r", "url_o", "url_r", "outcome_replication",
+                     "outcome_computation", "outcome_robustness", "reported_success", "pval_type_o", "pval_type_r", "pval_tails_o", "pval_tails_r"}
+        lost = set()
+        for path in (self.flora, self.fred):
+            for row in read_rows(path, {"", "na"}) if path.exists() else []:
+                for k, x in row.items():
+                    if x and k not in converted | DERIVED_COLUMNS and clean(x, {"nan", "none", "null", "n/a", "#n/a"}) and x not in held:
+                        if to_float(x) not in numbers:
+                            lost.add((k, x[:60]))
+        self.assertEqual(lost, set())
+
+    def test_unmapped_outcomes_are_marked_and_kept_raw(self):
+        unmapped = self.result["report"].get("flora_unmapped_outcomes", [])
+        for x in unmapped:
+            record = self.con.execute("SELECT source_record_id FROM source_record JOIN source_dataset USING (source_dataset_id) JOIN source USING (source_id) "
+                                      "WHERE name = 'FLoRA' AND record_key = ?", (x["record"],)).fetchone()
+            self.assertEqual(self.con.execute("SELECT code FROM replication_outcome WHERE source_record_id = ? AND dimension = ?",
+                                              (*record, x["dimension"])).fetchone(), ("unrecognised",))
+            self.assertIn((x["value"],), self.con.execute("SELECT value FROM source_value WHERE source_record_id = ?", record).fetchall())
 
     def test_one_work_per_doi_across_sources(self):
         n, distinct = self.con.execute("SELECT count(doi), count(DISTINCT doi) FROM work").fetchone()
@@ -281,6 +317,165 @@ class BuiltWithFlora(unittest.TestCase):
     def test_lighthouse_content_unchanged(self):
         self.assertEqual(self.con.execute("SELECT count(*) FROM v_classic_effect").fetchone()[0], len(json.loads(DATA.read_text(encoding="utf-8"))["effects"]))
         self.assertEqual(self.con.execute("SELECT count(*) FROM v_classic_paper").fetchone()[0], self.result["counts"]["effect_work"])
+
+
+def people(*names):
+    return json.dumps([{"given": g, "family": f, "sequence": "additional" if i else "first"} for i, (g, f) in enumerate(names)])
+
+
+class SmallSources(unittest.TestCase):
+    """Three papers: A (doi 10.1234/a) is replicated by B and C. The sheet links A to one effect and C to another."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        effect = {"discipline": "Social", "sub_discipline": "Social", "field": "Psychology", "status": "mixed", "clusters": ["Priming"]}
+        paper = {"classification": "foundational", "year": 2001}
+        (self.dir / "data.json").write_text(json.dumps({
+            "effects": [{**effect, "id": "e1", "name": "E1", "description": "one"}, {**effect, "id": "e2", "name": "E2", "description": "two"}],
+            "papers": [{**paper, "effect_id": "e1", "doi": "10.1234/a", "title": "Paper about alpha", "apa": "Zed, Y., & Ames, A. (2001). Paper about alpha."},
+                       {**paper, "effect_id": "e1", "doi": "", "title": "Undated note", "apa": "Ames, A. Undated note."},
+                       {**paper, "effect_id": "e2", "doi": "10.1234/c", "title": "Paper about gamma", "apa": ""}],
+            "wikis": [{"effect_id": "e1", "url": "https://en.wikipedia.org/wiki/One", "title": "One", "validation": "effect article", "pageid": 7}]}))
+        category = lambda key, *aliases: {"key": key, "label": key, "assessed": key != "unrecognised", "aliases": aliases}  # noqa: E731
+        (self.dir / "outcome_vocabulary.json").write_text(json.dumps({
+            "missing_markers": ["NA"], "replication": [category("successful"), category("failed"), category("unrecognised")],
+            "computational": [category("reproduced")], "robustness": [category("robust")]}))
+        a = {"doi_o": "10.1234/A", "title_o": "Paper about alpha", "author_o": people(("Yara", "Zed"), ("Ann", "Ames")), "year_o": "2001",
+             "journal_o": "J Alpha", "volume_o": "12"}
+        b = {"doi_r": "10.1234/b", "title_r": "Beta tests alpha", "author_r": people(("Bo", "Beck")), "year_r": "2010", "journal_r": "J Beta"}
+        c = {"doi_r": "10.1234/c", "title_r": "Paper about gamma", "author_r": people(("Cy", "Cole"), ("Yara", "Zed")), "year_r": "2012", "journal_r": "J Beta"}
+        self.csv("flora.csv", [
+            {**a, **b, "id": "F1", "type": "replication", "outcome_replication": "failed", "apa_ref_o": "Zed & Ames (2001)", "author_overlap": "0",
+             "outcome": "failed", "outcome_replication_quote": "no effect", "outcome_quote": "a different quote"},
+            {**a, **c, "id": "F2", "type": "replication", "outcome_replication": "cannot_be_determined", "author_overlap": "1"}])
+        finding = {"description": "Alpha raises beta", "tags": "alpha, beta", "n_o": "50", "es_value_o": "0.80", "es_type_o": "d", "study_o": "1"}
+        self.csv("fred.csv", [
+            {**a, **b, **finding, "effect_uid": "fe1", "n_r": "400", "es_value_r": "0.05", "es_type_r": "d", "reported_success": "failed", "study_r": "1"},
+            {**a, **b, **finding, "effect_uid": "fe2", "n_r": "410", "es_value_r": "F(1, 408) = 9", "es_type_r": "test statistic", "reported_success": "successful", "study_r": "2"},
+            {**a, **c, "description": "Alpha lowers delta", "effect_uid": "fe3", "n_r": "90", "pval_value_r": "1.7", "reported_success": "successful"},
+            {**a, "doi_r": "10.1234/a", "effect_uid": "fe4", "description": "pair of a paper with itself"}])
+        self.suppressions = self.dir / "suppressions.json"
+        self.db = self.build("first.db")
+
+    def csv(self, name, rows):
+        with (self.dir / name).open("w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for r in rows for k in r)), restval="NA")
+            w.writeheader()
+            w.writerows(rows)
+
+    def build(self, name):
+        build(self.dir / "data.json", self.dir / name, self.dir, self.dir / "fred.csv", None, Suppressions(self.suppressions))
+        return self.dir / name
+
+    def query(self, sql, *params, db=None):
+        con = sqlite3.connect(db or self.db)
+        try:
+            return con.execute(sql, params).fetchall()
+        finally:
+            con.close()
+
+    def erase(self, kind, apply=True, **args):
+        return erase(self.db, Suppressions(self.suppressions), kind, apply, **{"reason": "test", "reference": None, **args})
+
+    def content(self, db):
+        """Table contents without surrogate keys, to compare an erased database with a rebuilt one."""
+        exact = ["SELECT doi FROM work", "SELECT slug FROM effect", "SELECT record_key FROM source_record", "SELECT name FROM keyword",
+                 "SELECT description FROM claim", "SELECT n, value, value_reported FROM estimate", "SELECT url FROM wikipedia_article",
+                 "SELECT record_key, code FROM claim_replication JOIN source_record USING (source_record_id)"]
+        enriched = ["SELECT name FROM venue", "SELECT doi, given_name, family_name, position FROM byline_author JOIN work USING (work_id)",
+                    "SELECT doi, format, text FROM work_reference JOIN work USING (work_id)"]
+        return tuple({q: Counter(self.query(q, db=db)) for q in qs} for qs in (exact, enriched))
+
+    def assert_gone(self, *terms):
+        """Absent from the file itself, not just from queries, and still absent after a rebuild."""
+        rebuilt = self.build("rebuilt.db")
+        (exact, enriched), (exact_rebuilt, enriched_rebuilt) = self.content(self.db), self.content(rebuilt)
+        self.assertEqual(exact, exact_rebuilt)
+        for q, rows in enriched_rebuilt.items():   # a rebuild also loses what erased rows said about papers that remain
+            self.assertEqual(rows - enriched[q], Counter(), q)
+        for db in (self.db, rebuilt):
+            self.assertEqual(self.query("PRAGMA foreign_key_check", db=db), [])
+            for t in terms:
+                self.assertNotIn(t.encode(), db.read_bytes())
+        for t in terms:
+            self.assertNotIn(t, self.suppressions.read_text())
+
+    def test_both_sources_support_one_pair(self):
+        self.assertEqual(self.query("SELECT count(*) FROM replication_link"), [(2,)])
+        self.assertEqual(self.query("SELECT count(*) FROM replication_link_source"), [(5,)])
+
+    def test_findings_keep_every_verdict_and_share_the_original_estimate(self):
+        self.assertEqual(self.query("SELECT record_key, code FROM claim_replication JOIN source_record USING (source_record_id) ORDER BY 1"),
+                         [("fe1", "failed"), ("fe2", "successful"), ("fe3", "successful")])
+        self.assertEqual(self.query("SELECT n, value, value_reported, estimate_role FROM v_estimate WHERE claim_id = 1 ORDER BY n"),
+                         [(50, 0.8, None, "original"), (400, 0.05, None, "replication"), (410, None, "F(1, 408) = 9", "replication")])
+
+    def test_values_without_a_column_are_kept(self):
+        left = {(k, f): v for k, f, v in self.query("SELECT record_key, field, value FROM source_value JOIN source_record USING (source_record_id)")}
+        self.assertEqual(left[("F2", "outcome_replication")], "cannot_be_determined")
+        self.assertEqual(left[("fe3", "pval_value_r")], "1.7")
+        self.assertEqual(left[("fe4", "description")], "pair of a paper with itself")
+        self.assertEqual(left[("F1", "outcome_quote")], "a different quote")
+        self.assertNotIn(("F1", "outcome"), left)
+        self.assertNotIn(("F1", "volume_o"), left)
+
+    def test_authors_are_rows_and_overlap_is_derived(self):
+        self.assertEqual(self.query("SELECT DISTINCT position, given_name, family_name FROM byline_author JOIN work USING (work_id) WHERE doi = '10.1234/c' ORDER BY 1"),
+                         [(1, "Cy", "Cole"), (2, "Yara", "Zed")])
+        self.assertEqual(self.query("SELECT author_overlap_pct FROM v_author_overlap ORDER BY 1"), [(0.0,), (50.0,)])
+
+    def test_dry_run_changes_nothing(self):
+        before = self.db.read_bytes()
+        self.assertEqual(self.erase("work", apply=False, identifier="10.1234/a")["deleted"]["replication_link"], 2)
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertFalse(self.suppressions.exists())
+
+    def test_unknown_entry_is_an_error(self):
+        for kind, args in (("work", {"identifier": "10.1234/none"}), ("record", {"source": "FReD", "key": "fe9"}),
+                           ("effect", {"slug": "none"}), ("author", {"names": ["No One"], "orcids": []})):
+            with self.assertRaises(NotFound):
+                self.erase(kind, **args)
+
+    def test_erase_original_work(self):
+        self.erase("work", identifier="https://doi.org/10.1234/A")
+        self.assertEqual(self.query("SELECT doi FROM work ORDER BY 1"), [(None,), ("10.1234/c",)])   # C is still cited by the sheet; B was only here for A
+        self.assert_gone("10.1234/a", "10.1234/A", "Paper about alpha", "Alpha raises beta", "Beck")
+
+    def test_erase_replicating_work_keeps_the_original(self):
+        self.erase("work", identifier="10.1234/b")
+        self.assertEqual(self.query("SELECT description FROM claim"), [("Alpha lowers delta",)])
+        self.assert_gone("10.1234/b", "Beta tests alpha")
+
+    def test_erase_work_without_doi(self):
+        self.erase("work", identifier=str(self.query("SELECT work_id FROM work WHERE doi IS NULL")[0][0]))
+        self.assert_gone("Undated note")
+
+    def test_erase_author(self):
+        self.erase("author", names=["yara  zed"], orcids=[])
+        self.assertEqual(self.query("SELECT DISTINCT position, family_name FROM byline_author JOIN work USING (work_id) WHERE doi = '10.1234/a' ORDER BY 1"), [(1, None), (2, "Ames")])
+        self.assertEqual(self.query("SELECT count(*) FROM work"), [(4,)])
+        self.assertEqual(self.query("SELECT max(author_overlap_pct) FROM v_author_overlap"), [(50.0,)])
+        self.assert_gone("Yara", "Zed")
+
+    def test_similar_names_are_pointed_out(self):
+        self.assertEqual(self.erase("author", apply=False, names=["Ann Ames"], orcids=[])["similar"], [])
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE byline_author SET given_name = 'A.' WHERE family_name = 'Ames' AND source_dataset_id = (SELECT min(source_dataset_id) FROM byline_author)")
+        con.commit()
+        con.close()
+        self.assertEqual(self.erase("author", apply=False, names=["Ann Ames"], orcids=[])["similar"], [("A. Ames", 1)])
+
+    def test_erase_record(self):
+        self.erase("record", source="fred", key="fe1")
+        self.assertEqual(self.query("SELECT n FROM estimate ORDER BY n"), [(50,), (90,), (410,)])   # fe2 still rests on the original estimate
+        self.assert_gone("fe1")
+
+    def test_erase_effect(self):
+        self.erase("effect", slug="e1")
+        self.assertEqual(self.query("SELECT count(*) FROM work WHERE doi = '10.1234/a'"), [(1,)])   # still an original in FLoRA
+        self.assert_gone("Undated note", "wiki/One")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@
 --   • Small closed vocabularies are CHECK constraints; open ones are tables.
 --   • Derived values are views, not columns. Stored machine output (parsers,
 --     classifiers) records the method/version that produced it.
---   • Every imported fact can point to the source_dataset it came from.
+--   • Every imported row is a source_record; erasing one removes what only it supported.
 --   • Run with PRAGMA foreign_keys = ON (db/build.py does).
 -- ════════════════════════════════════════════════════════════════════════════
 
@@ -17,15 +17,35 @@ PRAGMA foreign_keys = ON;
 
 -- ── Provenance ──────────────────────────────────────────────────────────────
 
-CREATE TABLE source_dataset (
-  source_dataset_id INTEGER PRIMARY KEY,
-  name              TEXT NOT NULL,              -- e.g. 'Lighthouse sheet', 'FLoRA', 'Retraction Watch'
-  version           TEXT,                       -- release tag, snapshot date or file hash
+CREATE TABLE source (
+  source_id         INTEGER PRIMARY KEY,
+  name              TEXT NOT NULL UNIQUE,       -- e.g. 'Lighthouse sheet', 'FLoRA', 'Retraction Watch'
   url               TEXT,
-  licence           TEXT,
-  retrieved_at      TEXT NOT NULL,              -- ISO 8601
-  UNIQUE (name, version)
+  licence           TEXT
 ) STRICT;
+
+CREATE TABLE source_dataset (                   -- one imported version of a source
+  source_dataset_id INTEGER PRIMARY KEY,
+  source_id         INTEGER NOT NULL REFERENCES source,
+  version           TEXT,                       -- release tag, snapshot date or file hash
+  retrieved_at      TEXT NOT NULL,              -- ISO 8601
+  UNIQUE (source_id, version)
+) STRICT;
+
+CREATE TABLE source_record (
+  source_record_id  INTEGER PRIMARY KEY,
+  source_dataset_id INTEGER NOT NULL REFERENCES source_dataset ON DELETE CASCADE,
+  record_key        TEXT NOT NULL,              -- the source's own stable id, e.g. FReD's effect_uid
+  UNIQUE (source_dataset_id, record_key)
+) STRICT;
+
+-- Only cells the other tables do not hold: unmodelled, unparseable, or overruled by another source.
+CREATE TABLE source_value (
+  source_record_id  INTEGER NOT NULL REFERENCES source_record ON DELETE CASCADE,
+  field             TEXT NOT NULL,
+  value             TEXT NOT NULL,
+  PRIMARY KEY (source_record_id, field)
+) STRICT, WITHOUT ROWID;
 
 -- ── Lighthouse taxonomy: field ← discipline ← subdiscipline; clusters ────────
 
@@ -88,10 +108,8 @@ CREATE TABLE country (
 -- and its institution (that would be a transitive dependency).
 CREATE TABLE organisation (
   organisation_id   INTEGER PRIMARY KEY,
-  parent_id         INTEGER REFERENCES organisation,
-  kind              TEXT NOT NULL CHECK (kind IN ('institution','department')),
-  name              TEXT NOT NULL,
-  CHECK ((kind = 'institution') = (parent_id IS NULL))
+  parent_id         INTEGER REFERENCES organisation,   -- NULL = institution, otherwise a department
+  name              TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE institution (                      -- attributes that only institutions have
@@ -159,29 +177,43 @@ CREATE TABLE work (
   pmid              TEXT UNIQUE,
   title             TEXT NOT NULL,
   publication_year  INTEGER CHECK (publication_year BETWEEN 1600 AND 2100),
-  publication_date  TEXT,                       -- ISO date when known
   work_type         TEXT,                       -- Crossref/OpenAlex type, e.g. 'journal-article'
   venue_id          INTEGER REFERENCES venue,
+  volume            TEXT,
+  issue             TEXT,
+  pages             TEXT,
+  language          TEXT,
   abstract          TEXT,
-  citation_text     TEXT,                       -- formatted reference as supplied by a source (e.g. APA)
   url               TEXT,                       -- landing page; the only identifier some replications have
-  is_open_access    INTEGER CHECK (is_open_access IN (0,1)),
+  oa_url            TEXT,
   oa_status         TEXT CHECK (oa_status IN ('gold','green','hybrid','bronze','diamond','closed')),
-  source_dataset_id INTEGER REFERENCES source_dataset
+  source_dataset_id INTEGER REFERENCES source_dataset   -- where the kept title and year come from
 ) STRICT;
 
--- Author list exactly as a source printed it ("Smith, J.; Doe, A."), per source. Display
--- only, until authors are resolved into author/authorship (OpenAlex, ORCID).
-CREATE TABLE work_byline (
+-- Formatted references as a source supplies them. They contain author names, so erasing an author drops them.
+CREATE TABLE work_reference (
   work_id           INTEGER NOT NULL REFERENCES work ON DELETE CASCADE,
   source_dataset_id INTEGER NOT NULL REFERENCES source_dataset,
-  byline            TEXT NOT NULL,
-  PRIMARY KEY (work_id, source_dataset_id)
+  format            TEXT NOT NULL CHECK (format IN ('apa','bibtex')),
+  text              TEXT NOT NULL,
+  PRIMARY KEY (work_id, source_dataset_id, format)
+) STRICT, WITHOUT ROWID;
+
+-- Author names as a source prints them, until they are resolved into author/authorship (OpenAlex, ORCID).
+CREATE TABLE byline_author (
+  work_id           INTEGER NOT NULL REFERENCES work ON DELETE CASCADE,
+  source_dataset_id INTEGER NOT NULL REFERENCES source_dataset,
+  position          INTEGER NOT NULL CHECK (position >= 1),
+  given_name        TEXT,
+  family_name       TEXT,
+  literal_name      TEXT,                       -- consortia and names the source did not split
+  orcid             TEXT CHECK (orcid IS NULL OR orcid GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9X]'),
+  PRIMARY KEY (work_id, source_dataset_id, position)   -- a row without any name is an erased author
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE authorship (
   work_id           INTEGER NOT NULL REFERENCES work ON DELETE CASCADE,
-  author_id         INTEGER NOT NULL REFERENCES author,
+  author_id         INTEGER NOT NULL REFERENCES author ON DELETE CASCADE,
   author_order      INTEGER NOT NULL CHECK (author_order >= 1),   -- first/middle/last is derived (view)
   is_corresponding  INTEGER NOT NULL DEFAULT 0 CHECK (is_corresponding IN (0,1)),
   PRIMARY KEY (work_id, author_id),
@@ -246,8 +278,8 @@ CREATE TABLE work_citation_count (
   work_id           INTEGER NOT NULL REFERENCES work ON DELETE CASCADE,
   year              INTEGER NOT NULL,
   citations         INTEGER NOT NULL CHECK (citations >= 0),
-  source_dataset_id INTEGER REFERENCES source_dataset,
-  PRIMARY KEY (work_id, year)
+  source_dataset_id INTEGER NOT NULL REFERENCES source_dataset,
+  PRIMARY KEY (work_id, year, source_dataset_id)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE citation (
@@ -263,7 +295,7 @@ CREATE TABLE citation_stance (
   cited_work_id     INTEGER NOT NULL,
   stance            TEXT NOT NULL CHECK (stance IN ('supporting','mentioning','contrasting')),
   method            TEXT NOT NULL,              -- e.g. 'scite', 'classifier-v1'
-  PRIMARY KEY (citing_work_id, cited_work_id),
+  PRIMARY KEY (citing_work_id, cited_work_id, method),
   FOREIGN KEY (citing_work_id, cited_work_id) REFERENCES citation ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 
@@ -271,9 +303,8 @@ CREATE TABLE attention_count (
   work_id           INTEGER NOT NULL REFERENCES work ON DELETE CASCADE,
   channel           TEXT NOT NULL CHECK (channel IN ('news','policy','wikipedia','social','syllabi','blogs')),
   count             INTEGER NOT NULL CHECK (count >= 0),
-  retrieved_at      TEXT NOT NULL,
-  source_dataset_id INTEGER REFERENCES source_dataset,
-  PRIMARY KEY (work_id, channel)
+  source_dataset_id INTEGER NOT NULL REFERENCES source_dataset,   -- its retrieved_at dates the count
+  PRIMARY KEY (work_id, channel, source_dataset_id)
 ) STRICT, WITHOUT ROWID;
 
 -- ── Evidence about effects and works ────────────────────────────────────────
@@ -290,9 +321,18 @@ CREATE TABLE effect_work (
   UNIQUE (effect_id, position)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE effect_work_source (
+  source_record_id  INTEGER PRIMARY KEY REFERENCES source_record ON DELETE CASCADE,
+  effect_id         INTEGER NOT NULL,
+  work_id           INTEGER NOT NULL,
+  role              TEXT NOT NULL,
+  FOREIGN KEY (effect_id, work_id, role) REFERENCES effect_work ON DELETE CASCADE
+) STRICT;
+
 CREATE TABLE wikipedia_article (
   wikipedia_article_id INTEGER PRIMARY KEY,
   url               TEXT NOT NULL UNIQUE CHECK (url LIKE 'https://%.wikipedia.org/%'),
+  page_id           INTEGER,                    -- unique only within one language edition
   title             TEXT NOT NULL,
   created_year      INTEGER
 ) STRICT;
@@ -336,25 +376,30 @@ CREATE TABLE outcome_alias (
 -- Registered Report) are on that work, via work_practice; verdicts are in replication_outcome.
 CREATE TABLE replication_link (
   replication_link_id INTEGER PRIMARY KEY,
-  original_work_id  INTEGER NOT NULL REFERENCES work,
-  replicating_work_id INTEGER NOT NULL REFERENCES work,
+  original_work_id  INTEGER NOT NULL REFERENCES work ON DELETE CASCADE,
+  replicating_work_id INTEGER NOT NULL REFERENCES work ON DELETE CASCADE,
   kind              TEXT NOT NULL CHECK (kind IN ('replication','reproduction')),
   closeness         TEXT CHECK (closeness IN ('direct','close','conceptual')),
   sites             INTEGER CHECK (sites >= 1),
-  source_dataset_id INTEGER REFERENCES source_dataset,
-  source_record_ref TEXT,                       -- row id in the source, for tracing back
+  author_overlap    INTEGER CHECK (author_overlap >= 0),   -- authors shared by both papers, as coded by the source
   UNIQUE (original_work_id, replicating_work_id, kind),
   CHECK (original_work_id <> replicating_work_id)
 ) STRICT;
 
--- The pair's verdict on each dimension, with the quote it rests on.
+-- The records that report a pair: FLoRA and FReD often both do.
+CREATE TABLE replication_link_source (
+  source_record_id  INTEGER PRIMARY KEY REFERENCES source_record ON DELETE CASCADE,
+  replication_link_id INTEGER NOT NULL REFERENCES replication_link ON DELETE CASCADE
+) STRICT;
+
+-- One record's verdict on its pair, per dimension; v_replication_outcome picks one per pair.
 CREATE TABLE replication_outcome (
-  replication_link_id INTEGER NOT NULL REFERENCES replication_link ON DELETE CASCADE,
+  source_record_id  INTEGER NOT NULL REFERENCES replication_link_source ON DELETE CASCADE,
   dimension         TEXT NOT NULL,
   code              TEXT NOT NULL,
   quote             TEXT,
   quote_source      TEXT,                       -- where the quote comes from, e.g. 'abstract'
-  PRIMARY KEY (replication_link_id, dimension),
+  PRIMARY KEY (source_record_id, dimension),
   FOREIGN KEY (dimension, code) REFERENCES outcome_category
 ) STRICT, WITHOUT ROWID;
 
@@ -375,25 +420,32 @@ CREATE TABLE claim (
   description       TEXT NOT NULL,
   claim_text        TEXT,                       -- the sentence in the paper, when quoted
   page              TEXT,
-  study_label       TEXT,                       -- e.g. 'Study 2'
-  effect_id         INTEGER REFERENCES effect,  -- the Lighthouse effect it is an instance of, when known
-  source_dataset_id INTEGER REFERENCES source_dataset,
+  discipline_label  TEXT,                       -- the source's wording, not mapped to the Lighthouse taxonomy
+  effect_id         INTEGER REFERENCES effect ON DELETE SET NULL,  -- the Lighthouse effect it is an instance of, when known
   UNIQUE (work_id, description)
 ) STRICT;
 
--- A finding tested by a replication pair, with the finding-level verdict.
-CREATE TABLE claim_replication (
+CREATE TABLE keyword (
+  keyword_id        INTEGER PRIMARY KEY,
+  name              TEXT NOT NULL UNIQUE
+) STRICT;
+
+CREATE TABLE claim_keyword (
   claim_id          INTEGER NOT NULL REFERENCES claim ON DELETE CASCADE,
-  replication_link_id INTEGER NOT NULL REFERENCES replication_link ON DELETE CASCADE,
+  keyword_id        INTEGER NOT NULL REFERENCES keyword,
+  PRIMARY KEY (claim_id, keyword_id)
+) STRICT, WITHOUT ROWID;
+
+-- One source record testing a finding. Its pair follows from replication_link_source.
+CREATE TABLE claim_replication (
+  source_record_id  INTEGER PRIMARY KEY REFERENCES replication_link_source ON DELETE CASCADE,
+  claim_id          INTEGER NOT NULL REFERENCES claim ON DELETE CASCADE,
   code              TEXT,                       -- category in the 'replication' dimension
   quote             TEXT,
   quote_source      TEXT,
-  dimension         TEXT NOT NULL DEFAULT 'replication' CHECK (dimension = 'replication'),
-  source_dataset_id INTEGER REFERENCES source_dataset,
-  source_record_ref TEXT,                       -- e.g. FReD effect_id
-  PRIMARY KEY (claim_id, replication_link_id),
+  dimension         TEXT GENERATED ALWAYS AS ('replication') VIRTUAL,   -- exists only for the foreign key
   FOREIGN KEY (dimension, code) REFERENCES outcome_category
-) STRICT, WITHOUT ROWID;
+) STRICT;
 
 CREATE TABLE estimate_type (
   code              TEXT PRIMARY KEY,           -- as sources spell it, e.g. 'd', 'etasq (partial)', 'test statistic'
@@ -410,18 +462,32 @@ CREATE TABLE estimate (
   n                 INTEGER CHECK (n > 0),
   type_code         TEXT REFERENCES estimate_type,
   value             REAL,                       -- numeric value, when the reported value is a number
-  value_reported    TEXT,                       -- exactly as reported (test statistics are often text)
+  value_reported    TEXT,                       -- as reported, when it is not a plain number
   ci_low            REAL,
   ci_high           REAL,
   p_value           REAL CHECK (p_value BETWEEN 0 AND 1),
   p_comparator      TEXT CHECK (p_comparator IN ('<','<=','=','>=','>')),
   p_tails           INTEGER CHECK (p_tails IN (1,2)),
   nested            INTEGER CHECK (nested IN (0,1)),
-  source_dataset_id INTEGER REFERENCES source_dataset,
-  source_record_ref TEXT,
-  UNIQUE (claim_id, reported_in_work_id, source_record_ref),
+  derivation        TEXT,                       -- where it was read or how it was computed, e.g. 'p. 11, Table 1'
+  not_convertible_reason TEXT,                  -- why it cannot become a common effect size
   CHECK (ci_low IS NULL OR ci_high IS NULL OR ci_low <= ci_high),
-  CHECK (value IS NOT NULL OR value_reported IS NOT NULL OR n IS NOT NULL)   -- N alone still feeds power
+  CHECK (value IS NULL OR value_reported IS NULL),
+  CHECK (value IS NOT NULL OR value_reported IS NOT NULL OR n IS NOT NULL OR p_value IS NOT NULL)   -- N alone still feeds power
+) STRICT;
+
+-- Several records can rest on the same original estimate, which is stored once.
+CREATE TABLE claim_replication_estimate (
+  source_record_id  INTEGER NOT NULL REFERENCES claim_replication ON DELETE CASCADE,
+  estimate_id       INTEGER NOT NULL REFERENCES estimate ON DELETE CASCADE,
+  PRIMARY KEY (source_record_id, estimate_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE notice_publication (
+  notice_publication_id INTEGER PRIMARY KEY,
+  doi               TEXT UNIQUE,
+  pmid              TEXT UNIQUE,
+  CHECK (doi IS NOT NULL OR pmid IS NOT NULL)
 ) STRICT;
 
 CREATE TABLE integrity_notice (
@@ -429,21 +495,34 @@ CREATE TABLE integrity_notice (
   work_id           INTEGER NOT NULL REFERENCES work ON DELETE CASCADE,
   kind              TEXT NOT NULL CHECK (kind IN ('retraction','expression_of_concern','correction','reinstatement')),
   notice_date       TEXT,
-  notice_doi        TEXT,
-  pubmed_id         TEXT,
-  reason            TEXT,
+  notice_publication_id INTEGER REFERENCES notice_publication,   -- one notice can cover several works
   source_dataset_id INTEGER REFERENCES source_dataset,
   UNIQUE (work_id, kind, notice_date)
 ) STRICT;
+
+CREATE TABLE integrity_notice_reason (
+  integrity_notice_id INTEGER NOT NULL REFERENCES integrity_notice ON DELETE CASCADE,
+  reason            TEXT NOT NULL,
+  PRIMARY KEY (integrity_notice_id, reason)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE work_practice (
   work_id           INTEGER NOT NULL REFERENCES work ON DELETE CASCADE,
   practice          TEXT NOT NULL CHECK (practice IN ('preregistration','registered_report','open_data','open_code','open_materials','coi_statement','reporting_guideline')),
   status            TEXT NOT NULL CHECK (status IN ('yes','partial','no','unknown')),
-  evidence_url      TEXT,
   method            TEXT NOT NULL CHECK (method IN ('curated','registry','detected')),
-  source_dataset_id INTEGER REFERENCES source_dataset,
-  PRIMARY KEY (work_id, practice)
+  source_dataset_id INTEGER NOT NULL REFERENCES source_dataset,
+  PRIMARY KEY (work_id, practice, method, source_dataset_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE work_practice_evidence (           -- one paper can have a registration per study
+  work_id           INTEGER NOT NULL,
+  practice          TEXT NOT NULL,
+  method            TEXT NOT NULL,
+  source_dataset_id INTEGER NOT NULL,
+  url               TEXT NOT NULL,
+  PRIMARY KEY (work_id, practice, method, source_dataset_id, url),
+  FOREIGN KEY (work_id, practice, method, source_dataset_id) REFERENCES work_practice ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 
 -- statcheck-style recomputation of one reported test.
@@ -496,10 +575,10 @@ CREATE TABLE pubpeer_comment_topic (
 -- A department's parent must be an institution, and department slugs are unique per institution.
 CREATE TRIGGER department_parent_is_institution BEFORE INSERT ON department
 BEGIN
-  SELECT RAISE(ABORT, 'department must be an organisation of kind department under an institution')
+  SELECT RAISE(ABORT, 'department must sit directly under an institution')
   WHERE NOT EXISTS (
     SELECT 1 FROM organisation d JOIN organisation p ON p.organisation_id = d.parent_id
-    WHERE d.organisation_id = NEW.organisation_id AND d.kind = 'department' AND p.kind = 'institution');
+    WHERE d.organisation_id = NEW.organisation_id AND p.parent_id IS NULL);
   SELECT RAISE(ABORT, 'department slug already used in this institution')
   WHERE EXISTS (
     SELECT 1 FROM department x
@@ -508,10 +587,10 @@ BEGIN
     WHERE x.slug = NEW.slug AND xo.parent_id = no.parent_id);
 END;
 
-CREATE TRIGGER institution_kind BEFORE INSERT ON institution
+CREATE TRIGGER institution_is_root BEFORE INSERT ON institution
 BEGIN
-  SELECT RAISE(ABORT, 'institution row must belong to an organisation of kind institution')
-  WHERE (SELECT kind FROM organisation WHERE organisation_id = NEW.organisation_id) IS NOT 'institution';
+  SELECT RAISE(ABORT, 'an institution cannot sit under another organisation')
+  WHERE (SELECT parent_id FROM organisation WHERE organisation_id = NEW.organisation_id) IS NOT NULL;
 END;
 
 -- An effect's clusters must belong to the effect's own discipline.
@@ -527,7 +606,8 @@ CREATE TRIGGER claim_replication_same_original BEFORE INSERT ON claim_replicatio
 BEGIN
   SELECT RAISE(ABORT, 'claim belongs to a different paper than the pair''s original')
   WHERE (SELECT work_id FROM claim WHERE claim_id = NEW.claim_id)
-     IS NOT (SELECT original_work_id FROM replication_link WHERE replication_link_id = NEW.replication_link_id);
+     IS NOT (SELECT l.original_work_id FROM replication_link_source s JOIN replication_link l USING (replication_link_id)
+             WHERE s.source_record_id = NEW.source_record_id);
 END;
 
 -- An estimate is reported either in the claim's own paper or in a paper that replicates it.
@@ -538,6 +618,17 @@ BEGIN
     AND NOT EXISTS (
       SELECT 1 FROM claim c JOIN replication_link l ON l.original_work_id = c.work_id
       WHERE c.claim_id = NEW.claim_id AND l.replicating_work_id = NEW.reported_in_work_id);
+END;
+
+CREATE TRIGGER claim_replication_estimate_fits BEFORE INSERT ON claim_replication_estimate
+BEGIN
+  SELECT RAISE(ABORT, 'estimate belongs to another claim or another pair')
+  WHERE NOT EXISTS (
+    SELECT 1 FROM claim_replication cr
+    JOIN replication_link_source s USING (source_record_id)
+    JOIN replication_link l USING (replication_link_id)
+    JOIN estimate e ON e.claim_id = cr.claim_id AND e.reported_in_work_id IN (l.original_work_id, l.replicating_work_id)
+    WHERE cr.source_record_id = NEW.source_record_id AND e.estimate_id = NEW.estimate_id);
 END;
 
 -- ── Indexes for the pages' main lookups ─────────────────────────────────────
@@ -564,7 +655,14 @@ CREATE INDEX ix_repl_replicating      ON replication_link (replicating_work_id);
 CREATE INDEX ix_repl_outcome_code     ON replication_outcome (dimension, code);
 CREATE INDEX ix_claim_work            ON claim (work_id);
 CREATE INDEX ix_claim_effect          ON claim (effect_id);
-CREATE INDEX ix_claim_repl_link       ON claim_replication (replication_link_id);
+CREATE INDEX ix_claim_repl_claim      ON claim_replication (claim_id);
+CREATE INDEX ix_claim_repl_code       ON claim_replication (dimension, code);
+CREATE INDEX ix_claim_repl_estimate   ON claim_replication_estimate (estimate_id);
+CREATE INDEX ix_claim_keyword         ON claim_keyword (keyword_id);
+CREATE INDEX ix_link_source_link      ON replication_link_source (replication_link_id);
+CREATE INDEX ix_effect_work_source    ON effect_work_source (effect_id, work_id, role);
+CREATE INDEX ix_byline_family         ON byline_author (family_name);
+CREATE INDEX ix_notice_publication    ON integrity_notice (notice_publication_id);
 CREATE INDEX ix_estimate_claim        ON estimate (claim_id);
 CREATE INDEX ix_estimate_work         ON estimate (reported_in_work_id);
 CREATE INDEX ix_notice_work           ON integrity_notice (work_id);
@@ -602,6 +700,12 @@ SELECT work_id,
        sum(kind = 'correction')            AS corrections
 FROM integrity_notice GROUP BY work_id;
 
+-- The verdict shown for a pair: the first record imported wins when several give one.
+CREATE VIEW v_replication_outcome AS
+SELECT s.replication_link_id, o.dimension, o.code, o.quote, o.quote_source, min(o.source_record_id) AS source_record_id
+FROM replication_outcome o JOIN replication_link_source s USING (source_record_id)
+GROUP BY s.replication_link_id, o.dimension;
+
 -- Replication record of each original work, from the pairs' replication-dimension verdicts.
 CREATE VIEW v_work_replication AS
 SELECT l.original_work_id AS work_id,
@@ -613,9 +717,15 @@ SELECT l.original_work_id AS work_id,
        sum(o.code IS NOT NULL AND c.assessed = 1
            AND o.code NOT IN ('successful','mixed','failed')) AS other_assessed
 FROM replication_link l
-LEFT JOIN replication_outcome o ON o.replication_link_id = l.replication_link_id AND o.dimension = 'replication'
+LEFT JOIN v_replication_outcome o ON o.replication_link_id = l.replication_link_id AND o.dimension = 'replication'
 LEFT JOIN outcome_category c ON c.dimension = o.dimension AND c.code = o.code
 GROUP BY l.original_work_id;
+
+-- Share of the replicating paper's authors who also wrote the original, in percent.
+CREATE VIEW v_author_overlap AS
+SELECT l.replication_link_id, l.author_overlap,
+       round(100.0 * l.author_overlap / (SELECT max(position) FROM byline_author b WHERE b.work_id = l.replicating_work_id), 1) AS author_overlap_pct
+FROM replication_link l WHERE l.author_overlap IS NOT NULL;
 
 -- Estimates labelled original or replication (derived: original when reported in the claim's own paper).
 CREATE VIEW v_estimate AS
@@ -625,7 +735,7 @@ FROM estimate e JOIN claim c USING (claim_id);
 
 -- Organisation with its institution (itself, or its parent for a department) and country.
 CREATE VIEW v_organisation AS
-SELECT o.organisation_id, o.kind, o.name,
+SELECT o.organisation_id, CASE WHEN o.parent_id IS NULL THEN 'institution' ELSE 'department' END AS kind, o.name,
        coalesce(p.organisation_id, o.organisation_id) AS institution_id,
        coalesce(p.name, o.name)                       AS institution_name,
        i.country_iso2
@@ -646,15 +756,17 @@ FROM v_effect e;
 CREATE VIEW v_classic_paper AS
 SELECT ef.effect_id AS sort_effect, ew.position AS sort_position,
        ef.slug AS effect_id, ef.name AS effect_name,
-       w.title, w.doi, w.publication_year AS year, w.citation_text AS apa,
+       w.title, w.doi, w.publication_year AS year, a.text AS apa,
        ew.role AS classification, ew.summary,
        coalesce(i.is_retracted, 0) AS retracted,
-       r.notice_doi AS retraction_doi, r.notice_date AS retraction_date, r.pubmed_id AS retraction_pubmed_id
+       p.doi AS retraction_doi, r.notice_date AS retraction_date, p.pmid AS retraction_pubmed_id
 FROM effect_work ew
 JOIN effect ef USING (effect_id)
 JOIN work w USING (work_id)
-LEFT JOIN v_work_integrity i USING (work_id)
-LEFT JOIN integrity_notice r ON r.work_id = w.work_id AND r.kind = 'retraction';
+LEFT JOIN work_reference a ON a.work_id = ew.work_id AND a.source_dataset_id = ew.source_dataset_id AND a.format = 'apa'
+LEFT JOIN v_work_integrity i ON i.work_id = w.work_id
+LEFT JOIN integrity_notice r ON r.work_id = w.work_id AND r.kind = 'retraction'
+LEFT JOIN notice_publication p USING (notice_publication_id);
 
 CREATE VIEW v_classic_wiki AS
 SELECT ef.effect_id AS sort_effect, ew.position AS sort_position,

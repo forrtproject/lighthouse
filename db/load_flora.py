@@ -1,19 +1,4 @@
-"""Load FLoRA (reference pairs) and FReD (findings and effect sizes) into the database.
-
-Used by db/build.py. Both sources are optional: when their files are absent
-(e.g. on the Render build, which only has this repository) the build loads
-Lighthouse alone.
-
-Inputs
-  FLoRA  flora.csv + outcome_vocabulary.json (daily snapshot in flora-explorer/data,
-         copied from FReD-data's main branch; provenance in flora_meta.json)
-  FReD   FReD.xlsx from FReD-data/output
-
-What is deliberately not stored
-  FLoRA's generic `outcome` column joins the per-dimension verdicts into one
-  string ("computationally reproducible, robust"). It is derived from the
-  dimension columns, so storing it would break 3NF; the dimensions are stored.
-"""
+"""Load FLoRA (reference pairs) and FReD (findings and effect sizes) into the database. Used by db/build.py."""
 from __future__ import annotations
 
 import csv
@@ -27,23 +12,25 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$")
+from suppression import Suppressions, author_keys, normalise_doi, orcid_id, record_key, work_keys
+
 DIMENSION_COLUMNS = {
     # dimension: (verdict column, quote column, quote-source column)
     "replication": ("outcome_replication", "outcome_replication_quote", "out_quote_replication_source"),
     "computational": ("outcome_computation", "outcome_computational_quote", "out_quote_computational_source"),
     "robustness": ("outcome_robustness", "outcome_robustness_quote", "out_quote_robust_source"),
 }
+# Source column (without its _o/_r suffix) → work column.
+WORK_COLUMNS = {"title": "title", "year": "publication_year", "volume": "volume", "issue": "issue", "pages": "pages",
+                "language": "language", "url": "url", "oa_url": "oa_url", "oa_work_id": "openalex_id", "abstract": "abstract"}
+REFERENCE_COLUMNS = {"apa_ref": "apa", "bibtex_ref": "bibtex", "ref": "apa", "bibtex": "bibtex"}
+NAME_COLUMNS = {f"{c}_{side}" for c in ("author", *REFERENCE_COLUMNS) for side in "or"} | {"apa"}
+# Derived from other columns, or hashes of them, so never stored.
+DERIVED_COLUMNS = {"author_overlap_pct", "id_md5", "doi_o_hash", "doi_r_hash"}
 P_COMPARATOR = {"l (<)": "<", "<": "<", "e (=)": "=", '"="': "=", "=": "=", "g (>)": ">", ">": ">",
                 "ge (>=)": ">=", "le (<=)": "<=", "<=": "<=", ">=": ">="}
 STANDARDISED = {"d": 1, "g": 1, "r": 1, "etasq": 1, "etasq (partial)": 1, "beta (std)": 1, "r-squared": 1, "or": 0,
                 "b (unstd)": 0, "test statistic": 0}
-
-
-def normalise_doi(value: object) -> str | None:
-    s = str(value or "").strip()
-    s = re.sub(r"^https?://(dx\.)?doi\.org/", "", s, flags=re.I).strip().lower()
-    return s if DOI_RE.match(s) else None
 
 
 def clean(value: object, missing: set[str]) -> str | None:
@@ -163,7 +150,7 @@ class Works:
         if row:
             wid, t0, y0 = row
             if (title and title_core(t0) != title_core(title)) or (year and y0 and year != y0):
-                current = self.con.execute("SELECT s.name FROM work w LEFT JOIN source_dataset s USING (source_dataset_id) "
+                current = self.con.execute("SELECT s.name FROM work w LEFT JOIN source_dataset d USING (source_dataset_id) LEFT JOIN source s USING (source_id) "
                                            "WHERE w.work_id = ?", (wid,)).fetchone()[0]
                 higher = SOURCE_RANK.get(source_name, -1) > SOURCE_RANK.get(current, -1)
                 decision = merge_titles(t0, title, higher) if title else None
@@ -189,10 +176,165 @@ class Works:
             "INSERT INTO work (doi, title, publication_year, venue_id, url, source_dataset_id) VALUES (?,?,?,?,?,?)",
             (doi, title or url, year, self.venue(journal), url, source_id)).lastrowid
 
-    def byline(self, work_id: int, source_id: int, text: str | None) -> None:
-        if text:
-            self.con.execute("INSERT OR IGNORE INTO work_byline (work_id, source_dataset_id, byline) VALUES (?,?,?)",
-                             (work_id, source_id, text))
+    def describe(self, work_id: int, source_id: int, v: dict, side: str, hide_references: bool) -> None:
+        """Store what a source adds about a work; a value already known from another source is kept."""
+        for base, column in WORK_COLUMNS.items():
+            value = v.get(f"{base}_{side}")
+            if column in ("title", "publication_year") or value is None:
+                continue
+            if column == "url" and normalise_doi(value):
+                continue
+            self.con.execute(f"UPDATE OR IGNORE work SET {column} = coalesce({column}, ?) WHERE work_id = ?", (value, work_id))
+        if journal := v.get(f"journal_{side}"):
+            self.con.execute("UPDATE work SET venue_id = ? WHERE work_id = ? AND venue_id IS NULL", (self.venue(journal), work_id))
+        for a in v[f"author_{side}"] or []:
+            self.con.execute("INSERT OR IGNORE INTO byline_author (work_id, source_dataset_id, position, given_name, family_name, "
+                             "literal_name, orcid) VALUES (?,?,?,?,?,?,?)", (work_id, source_id, *a))
+        for base, fmt in REFERENCE_COLUMNS.items():
+            if (text := v.get(f"{base}_{side}")) and not hide_references:
+                self.con.execute("INSERT OR IGNORE INTO work_reference (work_id, source_dataset_id, format, text) VALUES (?,?,?,?)",
+                                 (work_id, source_id, fmt, text))
+
+
+def parse_authors(text: str | None) -> list[tuple]:
+    """(position, given, family, literal, orcid) per author. Some cells hold a plain name instead of JSON."""
+    if not text:
+        return []
+    try:
+        people = json.loads(text)
+    except ValueError:
+        people = [{"literal": text}]
+    out = []
+    for i, a in enumerate(people, start=1):
+        given, family = (str(a.get(k) or "").strip() or None for k in ("given", "family"))
+        literal = str(a.get("name") or a.get("literal") or "").strip() or None
+        if given or family or literal:
+            out.append((i, given, family, literal, orcid_id(a.get("ORCID"))))
+    return out
+
+
+def add_source(con, name: str, version: str | None, url: str | None) -> int:
+    con.execute("INSERT OR IGNORE INTO source (name, url) VALUES (?,?)", (name, url))
+    return con.execute(
+        "INSERT INTO source_dataset (source_id, version, retrieved_at) SELECT source_id, ?, ? FROM source WHERE name = ?",
+        (version, datetime.now(timezone.utc).isoformat(timespec="seconds"), name)).lastrowid
+
+
+def add_record(con, dataset_id: int, key: str) -> int:
+    return con.execute("INSERT INTO source_record (source_dataset_id, record_key) VALUES (?,?)", (dataset_id, key)).lastrowid
+
+
+def same(raw: str, stored: object) -> bool:
+    if stored is None:
+        return False
+    if isinstance(stored, (int, float)):
+        return to_float(raw) == float(stored)
+    return raw.strip() == str(stored).strip()
+
+
+def store_leftovers(con, record_id: int, raw: dict, stored: dict) -> None:
+    """Keep every source cell that cannot be read back from the modelled tables."""
+    con.executemany("INSERT INTO source_value (source_record_id, field, value) VALUES (?,?,?)",
+                    [(record_id, k, str(x)) for k, x in raw.items()
+                     if x is not None and k not in DERIVED_COLUMNS and not (stored.get(k) is True or same(str(x), stored.get(k)))])
+
+
+def read_rows(path: Path, missing: set[str]) -> list[dict]:
+    if path.suffix == ".xlsx":
+        import pandas as pd
+        rows = pd.read_excel(path, dtype=str).to_dict("records")
+    else:
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+    return [{k: clean(x, missing) for k, x in r.items()} for r in rows]
+
+
+class PairLoader:
+    """What FLoRA and FReD rows share: two papers, the pair they form, and the record that reports it."""
+
+    def __init__(self, con, dataset_id: int, source_name: str, suppressions: Suppressions, report: dict):
+        self.con, self.dataset_id, self.source_name = con, dataset_id, source_name
+        self.suppressions, self.report = suppressions, report
+        self.works = Works(con, report)
+        self.pending: list[tuple[int, dict, dict, dict]] = []
+        self.keys: Counter = Counter()
+
+    def redact(self, raw: dict) -> dict[str, bool] | None:
+        """Strip erased authors from the row. Returns which sides hide references, or None to skip the row."""
+        hidden = {}
+        for side in "or":
+            keys = work_keys(*(raw.get(f"{c}_{side}") for c in ("doi", "title", "year", "url")))
+            if self.suppressions.blocks("work", keys):
+                return None
+            people = parse_authors(raw.get(f"author_{side}"))
+            kept = [(a[0], None, None, None, None) if self.suppressions.blocks("author", author_keys(*a[1:])) else a for a in people]
+            hidden[side] = kept != people or self.suppressions.blocks("references", keys)
+            if hidden[side]:
+                for base in REFERENCE_COLUMNS:
+                    raw.pop(f"{base}_{side}", None)
+                raw.pop(f"author_{side}", None)
+            raw[f"_author_{side}"] = kept
+        return hidden
+
+    def load(self, raw: dict, key: str, kind: str | None) -> tuple[int, int, int, int, dict, dict] | None:
+        """Store one row: (record, pair, original, replicating, cells, cells known to be stored), or None if skipped."""
+        self.keys[key] += 1
+        if self.keys[key] > 1:
+            key = f"{key} #{self.keys[key]}"
+        hidden = self.redact(raw)
+        if hidden is None or self.suppressions.blocks("record", [record_key(self.source_name, key)]):
+            self.report["suppressed_rows"].append({"source": self.source_name})
+            return None
+        v = defaultdict(lambda: None, raw)
+        for side in "or":
+            v[f"author_{side}"] = raw.pop(f"_author_{side}")
+        record = add_record(self.con, self.dataset_id, key)
+        before = self.con.execute("SELECT coalesce(max(work_id), 0) FROM work").fetchone()[0]
+        o, rw = (self.works.get(doi=v[f"doi_{s}"], title=v[f"title_{s}"], year=v[f"year_{s}"], journal=v[f"journal_{s}"],
+                                url=v[f"url_{s}"], source_id=self.dataset_id, source_name=self.source_name) for s in "or")
+        prefix = self.source_name.lower()
+        problem = ("unidentifiable" if o is None or rw is None else "self_pairs" if o == rw
+                   else None if kind in ("replication", "reproduction") else "unknown_type")
+        if problem:
+            self.con.execute("DELETE FROM work WHERE work_id > ?", (before,))
+            self.report[f"{prefix}_{problem}"].append({"record": key, "doi": normalise_doi(v["doi_o"]), "type": kind})
+            store_leftovers(self.con, record, raw, {})
+            return None
+        for work, side in ((o, "o"), (rw, "r")):
+            self.works.describe(work, self.dataset_id, v, side, hidden[side])
+        self.con.execute("INSERT OR IGNORE INTO replication_link (original_work_id, replicating_work_id, kind) VALUES (?,?,?)", (o, rw, kind))
+        overlap = to_float(v["author_overlap"])
+        self.con.execute("UPDATE replication_link SET author_overlap = coalesce(author_overlap, ?) "
+                         "WHERE original_work_id = ? AND replicating_work_id = ? AND kind = ?",
+                         (int(overlap) if overlap is not None else None, o, rw, kind))
+        link = self.con.execute("SELECT replication_link_id FROM replication_link WHERE original_work_id = ? AND replicating_work_id = ? "
+                                "AND kind = ?", (o, rw, kind)).fetchone()[0]
+        self.con.execute("INSERT INTO replication_link_source (source_record_id, replication_link_id) VALUES (?,?)", (record, link))
+        stored: dict = {"type": kind}
+        self.pending.append((record, raw, stored, {"o": o, "r": rw, "link": link}))
+        return record, link, o, rw, v, stored
+
+    def finish(self) -> None:
+        """Runs after all rows, because later rows can still change a work's title or year."""
+        con = self.con
+        columns = ", ".join(f"w.{c}" for c in WORK_COLUMNS.values())
+        for record, raw, stored, ids in self.pending:
+            stored["author_overlap"] = con.execute("SELECT author_overlap FROM replication_link WHERE replication_link_id = ?", (ids["link"],)).fetchone()[0]
+            for side in "or":
+                doi, journal, *values = con.execute(f"SELECT w.doi, v.name, {columns} FROM work w LEFT JOIN venue v USING (venue_id) "
+                                                    "WHERE w.work_id = ?", (ids[side],)).fetchone()
+                stored.update({f"{c}_{side}": x for c, x in zip(WORK_COLUMNS, values)})
+                stored[f"journal_{side}"] = journal
+                if doi and normalise_doi(raw.get(f"doi_{side}")) == doi:
+                    stored[f"doi_{side}"] = True
+                if doi and normalise_doi(raw.get(f"url_{side}")) == doi:
+                    stored[f"url_{side}"] = True
+                names = con.execute("SELECT position, given_name, family_name, literal_name, orcid FROM byline_author "
+                                    "WHERE work_id = ? AND source_dataset_id = ? ORDER BY position", (ids[side], self.dataset_id)).fetchall()
+                stored[f"author_{side}"] = names == parse_authors(raw.get(f"author_{side}"))
+                refs = dict(con.execute("SELECT format, text FROM work_reference WHERE work_id = ? AND source_dataset_id = ?", (ids[side], self.dataset_id)))
+                stored.update({f"{c}_{side}": refs.get(f) for c, f in REFERENCE_COLUMNS.items()})
+            store_leftovers(con, record, raw, stored)
 
 
 def load_vocabulary(con: sqlite3.Connection, vocab_path: Path) -> tuple[dict, set[str]]:
@@ -213,123 +355,129 @@ def load_vocabulary(con: sqlite3.Connection, vocab_path: Path) -> tuple[dict, se
     return alias, missing
 
 
-def load_flora(con, csv_path: Path, meta_path: Path | None, alias: dict, missing: set[str], report: dict) -> int:
-    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path and meta_path.exists() else {}
-    src = con.execute(
-        "INSERT INTO source_dataset (name, version, url, licence, retrieved_at) VALUES (?,?,?,?,?)",
-        ("FLoRA", meta.get("last_updated") or file_version(csv_path), meta.get("source_url"), None,
-         datetime.now(timezone.utc).isoformat(timespec="seconds"))).lastrowid
-    works = Works(con, report)
-    with csv_path.open(encoding="utf-8", newline="") as f:
-        rows = list(csv.DictReader(f))
-    for i, r in enumerate(rows, start=1):
-        v = {k: clean(x, missing) for k, x in r.items()}
-        o = works.get(doi=v["doi_o"], title=v["title_o"], year=v["year_o"], journal=v["journal_o"], url=None, source_id=src, source_name="FLoRA")
-        rw = works.get(doi=v["doi_r"], title=v["title_r"], year=v["year_r"], journal=v["journal_r"], url=v["url_r"], source_id=src, source_name="FLoRA")
-        if o is None or rw is None:
-            report["flora_unidentifiable"].append({"row": i}); continue
-        if o == rw:
-            report["flora_self_pairs"].append({"row": i, "doi": normalise_doi(v["doi_o"])}); continue
-        works.byline(o, src, v["author_o"]); works.byline(rw, src, v["author_r"])
-        kind = (v["type"] or "").lower()
-        if kind not in ("replication", "reproduction"):
-            report["flora_unknown_type"].append({"row": i, "type": v["type"]}); continue
-        try:
-            link = con.execute(
-                "INSERT INTO replication_link (original_work_id, replicating_work_id, kind, source_dataset_id, source_record_ref) VALUES (?,?,?,?,?)",
-                (o, rw, kind, src, f"row {i}")).lastrowid
-        except sqlite3.IntegrityError:
-            report["flora_duplicate_pairs"].append({"row": i, "doi_o": normalise_doi(v["doi_o"]), "doi_r": normalise_doi(v["doi_r"])}); continue
+def outcome_code(alias: dict, dimension: str, raw: str, stored: dict, column: str) -> str | None:
+    """FLoRA reserves 'unrecognised' for values outside its vocabulary; the raw value then stays in source_value."""
+    code = alias.get((dimension, raw.lower()))
+    if code:
+        stored[column] = True
+    return code or alias.get((dimension, "unrecognised"))
+
+
+def overall_outcome(v: dict, kind: str) -> dict:
+    """FLoRA's overall outcome columns, rebuilt from the per-dimension ones; a source cell is kept only when it differs."""
+    used = [(dim.capitalize(), *(v[c] for c in columns)) for dim, columns in DIMENSION_COLUMNS.items()]
+    label = "{0}: {1}" if kind == "reproduction" else "{1}"
+    join = lambda i: " || ".join(label.format(u[0], u[i]) for u in used if u[i])  # noqa: E731
+    return {"outcome": ", ".join(u[1] for u in used if u[1]), "outcome_quote": join(2), "outcome_quote_source": join(3)}
+
+
+def load_flora(con, rows: list[dict], version: str, url: str | None, alias: dict, report: dict,
+               suppressions: Suppressions | None = None) -> int:
+    loader = PairLoader(con, add_source(con, "FLoRA", version, url), "FLoRA", suppressions or Suppressions(), report)
+    for raw in rows:
+        raw = dict(raw)
+        kind = (raw.get("type") or "").lower()
+        key = raw.pop("id", None) or f"{kind}: {raw.get('doi_o') or raw.get('title_o')} > {raw.get('doi_r') or raw.get('url_r') or raw.get('title_r')}"
+        loaded = loader.load(raw, key, kind)
+        if loaded is None:
+            continue
+        record, link, _, _, v, stored = loaded
+        if con.execute("SELECT count(*) FROM replication_link_source s JOIN source_record r USING (source_record_id) "
+                       "WHERE s.replication_link_id = ? AND r.source_dataset_id = ?", (link, loader.dataset_id)).fetchone()[0] > 1:
+            report["flora_duplicate_pairs"].append({"record": key, "doi_o": normalise_doi(v["doi_o"]), "doi_r": normalise_doi(v["doi_r"])})
+        stored["source_display_id"] = v["flora_id"]
+        stored.update(overall_outcome(v, kind))
         for dim, (vc, qc, sc) in DIMENSION_COLUMNS.items():
-            raw = v.get(vc)
-            if raw is None:
+            if v[vc] is None:
                 continue
-            code = alias.get((dim, raw.lower()))
+            code = outcome_code(alias, dim, v[vc], stored, vc)
+            if not stored.get(vc):
+                report["flora_unmapped_outcomes"].append({"record": key, "dimension": dim, "value": v[vc]})
             if code is None:
-                report["flora_unmapped_outcomes"].append({"row": i, "dimension": dim, "value": raw}); continue
-            con.execute("INSERT INTO replication_outcome (replication_link_id, dimension, code, quote, quote_source) VALUES (?,?,?,?,?)",
-                        (link, dim, code, v.get(qc), v.get(sc)))
+                continue
+            con.execute("INSERT INTO replication_outcome (source_record_id, dimension, code, quote, quote_source) VALUES (?,?,?,?,?)",
+                        (record, dim, code, v[qc], v[sc]))
+            stored.update({qc: v[qc], sc: v[sc]})
+    loader.finish()
     return len(rows)
 
 
-def load_fred(con, xlsx_path: Path, alias: dict, missing: set[str], report: dict) -> int:
-    import pandas as pd  # already a dependency of import_xlsx.py
-    df = pd.read_excel(xlsx_path)
-    src = con.execute(
-        "INSERT INTO source_dataset (name, version, url, licence, retrieved_at) VALUES (?,?,?,?,?)",
-        ("FReD", file_version(xlsx_path), "https://github.com/forrtproject/FReD-data", None,
-         datetime.now(timezone.utc).isoformat(timespec="seconds"))).lastrowid
-    works = Works(con, report)
-    types = {t for (t,) in con.execute("SELECT code FROM estimate_type")}
-    prereg_seen: dict[int, str] = {}
+def add_estimate(con, claim_id: int, work_id: int, side: str, v: dict, stored: dict, key: str, report: dict) -> int | None:
+    c = lambda name: f"{name}_{side}"  # noqa: E731
+    n, num, typ = to_int(v[c("n")]), to_float(v[c("es_value")]), v[c("es_type")]
+    p = to_float(v[c("pval_value")])
+    p = p if p is not None and 0 <= p <= 1 else None
+    if n is None and v[c("es_value")] is None and p is None:
+        return None
+    if typ:
+        con.execute("INSERT OR IGNORE INTO estimate_type (code, is_standardised) VALUES (?,?)", (typ, STANDARDISED.get(typ.lower())))
+    comp_raw, tails_raw, nested_raw = v[c("pval_type")], v[c("pval_tails")], v[c("nested")]
+    comp = P_COMPARATOR.get(comp_raw.strip('"')) if comp_raw else None
+    if comp_raw and comp is None:
+        report["fred_unmapped_p_comparators"].append({"record": key, "value": comp_raw})
+    tails = int(tails_raw[0]) if tails_raw and tails_raw[0] in "12" else None
+    nested = {"yes": 1, "no": 0}.get((nested_raw or "").lower())
+    values = {"claim_id": claim_id, "reported_in_work_id": work_id, "study_label": v[c("study")], "n": n, "type_code": typ,
+              "value": num, "value_reported": None if num is not None else v[c("es_value")], "p_value": p, "p_comparator": comp,
+              "p_tails": tails, "nested": nested, "derivation": v[c("es_repr")], "not_convertible_reason": v[c("es_not_convertible")]}
+    stored.update({c("study"): values["study_label"], c("n"): n, c("es_type"): typ, c("es_value"): num if num is not None else v[c("es_value")],
+                   c("pval_value"): p, c("pval_type"): comp is not None, c("pval_tails"): tails is not None, c("nested"): nested is not None,
+                   c("es_repr"): values["derivation"], c("es_not_convertible"): values["not_convertible_reason"]})
+    found = con.execute("SELECT estimate_id FROM estimate WHERE " + " AND ".join(f"{k} IS ?" for k in values), tuple(values.values())).fetchone()
+    return found[0] if found else con.execute(
+        f"INSERT INTO estimate ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})", tuple(values.values())).lastrowid
 
-    def estimate(claim_id, work_id, side, v, ref):
-        n = to_int(v.get(f"n_{side}"))
-        es_raw = v.get(f"es_value_{side}")
-        typ = v.get(f"es_type_{side}")
-        if typ and typ not in types:
-            con.execute("INSERT INTO estimate_type (code, is_standardised) VALUES (?,?)", (typ, STANDARDISED.get(typ.lower())))
-            types.add(typ)
-        num = to_float(es_raw)
-        comp_raw = v.get(f"pval_type_{side}")
-        comp = P_COMPARATOR.get(comp_raw.strip('"')) if comp_raw else None   # some cells are quoted, e.g. '"<"'
-        if comp_raw and comp is None:
-            report["fred_unmapped_p_comparators"].append({"record": ref, "value": comp_raw})
-        p = to_float(v.get(f"pval_value_{side}"))
-        tails_raw = v.get(f"pval_tails_{side}")
-        tails = int(tails_raw[0]) if tails_raw and tails_raw[0] in "12" else None
-        nested_raw = (v.get(f"nested_{side}") or "").lower()
-        if num is None and es_raw is None and n is None:
-            return
-        try:
-            con.execute(
-                "INSERT INTO estimate (claim_id, reported_in_work_id, study_label, n, type_code, value, value_reported, p_value, "
-                "p_comparator, p_tails, nested, source_dataset_id, source_record_ref) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (claim_id, work_id, v.get(f"study_{side}"), n, typ, num, None if num is not None else es_raw,
-                 p if p is not None and 0 <= p <= 1 else None, comp, tails,
-                 1 if nested_raw == "yes" else 0 if nested_raw == "no" else None, src, ref))
-        except sqlite3.IntegrityError as e:
-            report["fred_rejected_estimates"].append({"record": ref, "side": side, "error": str(e)})
 
-    def prereg(work_id, url):
-        if url and work_id not in prereg_seen:
-            prereg_seen[work_id] = url
-            con.execute("INSERT OR IGNORE INTO work_practice (work_id, practice, status, evidence_url, method, source_dataset_id) "
-                        "VALUES (?, 'preregistration', 'yes', ?, 'curated', ?)", (work_id, url, src))
-
-    for _, row in df.iterrows():
-        v = {k: clean(x, missing) for k, x in row.items()}
-        ref = f"FReD effect_id {v.get('effect_id')}"
-        o = works.get(doi=v.get("doi_o"), title=v.get("title_o"), year=v.get("year_o"), journal=v.get("journal_o"), url=None, source_id=src, source_name="FReD")
-        rw = works.get(doi=v.get("doi_r"), title=v.get("title_r"), year=v.get("year_r"), journal=v.get("journal_r"), url=v.get("url_r"), source_id=src, source_name="FReD")
-        if o is None or rw is None or o == rw:
-            report["fred_unidentifiable"].append({"record": ref}); continue
-        works.byline(o, src, v.get("author_o")); works.byline(rw, src, v.get("author_r"))
-        link = con.execute("SELECT replication_link_id FROM replication_link WHERE original_work_id=? AND replicating_work_id=? AND kind='replication'",
-                           (o, rw)).fetchone()
-        if link:
-            link = link[0]
-        else:
-            report["fred_pairs_not_in_flora"].append({"record": ref, "doi_o": normalise_doi(v.get("doi_o")), "doi_r": normalise_doi(v.get("doi_r"))})
-            link = con.execute("INSERT INTO replication_link (original_work_id, replicating_work_id, kind, source_dataset_id, source_record_ref) "
-                               "VALUES (?,?,'replication',?,?)", (o, rw, src, ref)).lastrowid
-        description = v.get("description") or v.get("claim_text_o")
+def load_fred(con, rows: list[dict], version: str, alias: dict, report: dict, suppressions: Suppressions | None = None) -> int:
+    loader = PairLoader(con, add_source(con, "FReD", version, "https://github.com/forrtproject/FReD-data"), "FReD",
+                        suppressions or Suppressions(), report)
+    for raw in rows:
+        raw = dict(raw)
+        key = raw.pop("effect_uid", None) or f"effect_id {raw.get('effect_id')}"
+        loaded = loader.load(raw, key, "replication")
+        if loaded is None:
+            continue
+        record, link, o, rw, v, stored = loaded
+        if not con.execute("SELECT 1 FROM replication_link_source s JOIN source_record r USING (source_record_id) "
+                           "WHERE s.replication_link_id = ? AND r.source_dataset_id <> ?", (link, loader.dataset_id)).fetchone():
+            report["fred_pairs_not_in_flora"].append({"record": key, "doi_o": normalise_doi(v["doi_o"]), "doi_r": normalise_doi(v["doi_r"])})
+        for work, side in ((o, "o"), (rw, "r")):
+            if url := v[f"prereg_{side}"]:
+                practice = (work, "preregistration", "curated", loader.dataset_id)
+                con.execute("INSERT OR IGNORE INTO work_practice (work_id, practice, method, source_dataset_id, status) VALUES (?,?,?,?,'yes')", practice)
+                con.execute("INSERT OR IGNORE INTO work_practice_evidence (work_id, practice, method, source_dataset_id, url) VALUES (?,?,?,?,?)",
+                            (*practice, url))
+                stored[f"prereg_{side}"] = url
+        description = v["description"] or v["claim_text_o"]
         if not description:
-            report["fred_no_claim_text"].append({"record": ref}); continue
-        claim = con.execute("SELECT claim_id FROM claim WHERE work_id=? AND description=?", (o, description)).fetchone()
-        claim = claim[0] if claim else con.execute(
-            "INSERT INTO claim (work_id, description, claim_text, page, study_label, source_dataset_id) VALUES (?,?,?,?,?,?)",
-            (o, description, v.get("claim_text_o"), v.get("claim_page_o"), v.get("study_o"), src)).lastrowid
-        verdict = v.get("reported_success")
-        code = alias.get(("replication", verdict.lower())) if verdict else None
-        if verdict and code is None:
-            report["fred_unmapped_outcomes"].append({"record": ref, "value": verdict})
-        con.execute("INSERT OR IGNORE INTO claim_replication (claim_id, replication_link_id, code, quote, quote_source, source_dataset_id, source_record_ref) "
-                    "VALUES (?,?,?,?,?,?,?)", (claim, link, code, v.get("reported_success_quote"), v.get("reported_success_quote_source"), src, ref))
-        estimate(claim, o, "o", v, ref)
-        estimate(claim, rw, "r", v, ref)
-        prereg(o, v.get("prereg_o")); prereg(rw, v.get("prereg_r"))
-    return len(df)
+            report["fred_no_claim_text"].append({"record": key})
+            continue
+        tags = {t.strip() for t in (v["tags"] or "").split(",")} - {""}
+        claim = con.execute("SELECT claim_id FROM claim WHERE work_id = ? AND description = ?", (o, description)).fetchone()
+        if claim:
+            claim = claim[0]
+        else:
+            claim = con.execute("INSERT INTO claim (work_id, description, claim_text, page, discipline_label) VALUES (?,?,?,?,?)",
+                                (o, description, v["claim_text_o"], v["claim_page_o"], v["discipline"])).lastrowid
+            for t in sorted(tags):
+                con.execute("INSERT OR IGNORE INTO keyword (name) VALUES (?)", (t,))
+                con.execute("INSERT INTO claim_keyword (claim_id, keyword_id) SELECT ?, keyword_id FROM keyword WHERE name = ?", (claim, t))
+        text, page, discipline = con.execute("SELECT claim_text, page, discipline_label FROM claim WHERE claim_id = ?", (claim,)).fetchone()
+        stored_tags = {t for (t,) in con.execute("SELECT name FROM claim_keyword JOIN keyword USING (keyword_id) WHERE claim_id = ?", (claim,))}
+        stored.update({"description": v["description"] and description, "claim_text_o": text, "claim_page_o": page,
+                       "discipline": discipline, "tags": tags == stored_tags})
+        verdict = v["reported_success"]
+        code = outcome_code(alias, "replication", verdict, stored, "reported_success") if verdict else None
+        if verdict and not stored.get("reported_success"):
+            report["fred_unmapped_outcomes"].append({"record": key, "value": verdict})
+        con.execute("INSERT INTO claim_replication (source_record_id, claim_id, code, quote, quote_source) VALUES (?,?,?,?,?)",
+                    (record, claim, code, v["reported_success_quote"], v["reported_success_quote_source"]))
+        stored.update({c: v[c] for c in ("reported_success_quote", "reported_success_quote_source")})
+        for work, side in ((o, "o"), (rw, "r")):
+            if estimate := add_estimate(con, claim, work, side, v, stored, key, report):
+                con.execute("INSERT INTO claim_replication_estimate (source_record_id, estimate_id) VALUES (?,?)", (record, estimate))
+    loader.finish()
+    return len(rows)
 
 
 def cross_check(con: sqlite3.Connection) -> dict:
@@ -371,10 +519,11 @@ def cross_check(con: sqlite3.Connection) -> dict:
                AND ew.work_id IN (SELECT replicating_work_id FROM replication_link)
                AND ew.work_id NOT IN (SELECT original_work_id FROM replication_link)""")]
     # FLoRA's pair verdict vs FReD's finding verdicts for the same pair.
-    rows = q("""SELECT wo.doi, wr.doi, o.code, group_concat(DISTINCT cr.code) FROM replication_outcome o
+    rows = q("""SELECT wo.doi, wr.doi, o.code, group_concat(DISTINCT cr.code) FROM v_replication_outcome o
                 JOIN replication_link l ON l.replication_link_id = o.replication_link_id
                 JOIN work wo ON wo.work_id = l.original_work_id JOIN work wr ON wr.work_id = l.replicating_work_id
-                JOIN claim_replication cr ON cr.replication_link_id = o.replication_link_id
+                JOIN replication_link_source s ON s.replication_link_id = o.replication_link_id
+                JOIN claim_replication cr ON cr.source_record_id = s.source_record_id
                 WHERE o.dimension = 'replication' AND cr.code IS NOT NULL GROUP BY o.replication_link_id""")
     agree = Counter()
     disagreements = []
