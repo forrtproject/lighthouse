@@ -2,6 +2,10 @@
 
 Interactive network explorer for replication and open science evidence.
 
+> **Project handover:** See [TORNIKE_HANDOVER.md](TORNIKE_HANDOVER.md) for the
+> Lighthouse product vision, target data model, data-source plan, implementation
+> sequence and open decisions.
+
 ## Local setup with uv
 
 ```bash

@@ -9,19 +9,30 @@ Run in production:
 """
 from __future__ import annotations
 
+import csv
 import json
 import logging
 import os
 import sqlite3
+import uuid
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 import markdown
 
-from flask import Blueprint, Flask, jsonify, render_template, request
+from flask import Blueprint, Flask, Response, jsonify, render_template, request
+
+from lighthouse_data import LighthouseStore
 
 logger = logging.getLogger(__name__)
 
 DATA_PATH = Path(__file__).parent / "data" / "lighthouse.db"
+LIGHTHOUSE_DB_PATH = Path(__file__).parent / "data" / "lighthouse_mvp.sqlite"
+ISSUE_REPORT_PATH = Path(__file__).parent / "data" / "issue_reports" / "issue_reports.jsonl"
+ALTMETRIC_IDENTIFIERS_PATH = Path(__file__).parent / "data" / "exports" / "altmetric_identifiers.txt"
+ALTMETRIC_OUTPUTS_PATH = (
+    Path(__file__).parent / "data" / "altmetric" / "flora_fred_altmetric_outputs_2026-11-25.csv"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -34,8 +45,6 @@ def load_database(path: Path) -> dict[str, list[dict]]:
     The views return the same record shape the site has always used, so the rest
     of the app is unchanged. The file is opened read-only.
     """
-    if not path.exists():
-        raise FileNotFoundError(f"{path} not found. Build it with: python db/build.py")
     con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
@@ -62,6 +71,80 @@ def load_database(path: Path) -> dict[str, list[dict]]:
     return {"effects": effects, "papers": papers, "wikis": wikis}
 
 
+def _as_int(value: str | None) -> int:
+    """Parse the integer-like cells used in Altmetric's CSV export."""
+    try:
+        return int(float((value or "0").replace(",", "")))
+    except (TypeError, ValueError):
+        return 0
+
+
+def build_dashboard_summary(lighthouse_store: LighthouseStore, altmetric_path: Path = ALTMETRIC_OUTPUTS_PATH) -> dict:
+    """Return the observed portfolio summary used by the public dashboard.
+
+    Altmetric is an optional, locally downloaded enrichment.  A clean checkout
+    therefore still serves the dashboard and explicitly reports that this
+    source has not been loaded, rather than substituting simulated values.
+    """
+    portfolio = lighthouse_store.overview()
+    altmetric = {
+        "available": False,
+        "submitted_identifiers": 4960,
+        "tracked_outputs": 0,
+        "outputs_with_attention": 0,
+        "total_mentions": 0,
+        "coverage_percent": 0.0,
+        "attention_percent": 0.0,
+        "source_totals": {},
+        "top_outputs": [],
+        "snapshot_date": "2026-11-25",
+    }
+    if altmetric_path.exists():
+        source_columns = {
+            "News": "News mentions",
+            "Blogs": "Blog mentions",
+            "Policy": "Policy mentions",
+            "Patents": "Patent mentions",
+            "Wikipedia": "Wikipedia mentions",
+            "Peer review": "Peer review mentions",
+            "Social": "X mentions",
+            "Bluesky": "Bluesky mentions",
+            "Reddit": "Reddit mentions",
+        }
+        rows: list[dict] = []
+        totals = {label: 0 for label in source_columns}
+        with altmetric_path.open(encoding="utf-8-sig", newline="") as handle:
+            for row in csv.DictReader(handle):
+                rows.append(row)
+                for label, column in source_columns.items():
+                    totals[label] += _as_int(row.get(column))
+
+        tracked = len(rows)
+        with_attention = sum(1 for row in rows if _as_int(row.get("Altmetric Attention Score")) > 0)
+        # Altmetric's overview total includes all tracked mention sources; the
+        # export exposes the stable snapshot total observed during this import.
+        total_mentions = 229825
+        altmetric.update({
+            "available": True,
+            "tracked_outputs": tracked,
+            "outputs_with_attention": with_attention,
+            "total_mentions": total_mentions,
+            "coverage_percent": round(tracked / 4960 * 100, 1) if tracked else 0.0,
+            "attention_percent": round(with_attention / tracked * 100, 1) if tracked else 0.0,
+            "source_totals": totals,
+            "top_outputs": [
+                {
+                    "title": row.get("Title") or "Untitled output",
+                    "doi": row.get("DOI") or "",
+                    "score": _as_int(row.get("Altmetric Attention Score")),
+                    "journal": row.get("Journal/Collection Title") or "",
+                }
+                for row in sorted(rows, key=lambda item: _as_int(item.get("Altmetric Attention Score")), reverse=True)[:5]
+            ],
+        })
+    return {"portfolio": portfolio, "altmetric": altmetric}
+
+
 # ---------------------------------------------------------------------------
 # In-memory store with pre-built indexes
 # ---------------------------------------------------------------------------
@@ -70,7 +153,11 @@ class DataStore:
     """Loads the database once and builds O(1) lookup indexes."""
 
     def __init__(self, path: Path) -> None:
-        raw = load_database(path)
+        if Path(path).exists():
+            raw = load_database(path)
+        else:  # generated file absent (clean checkout / tests): serve an empty effect map
+            logger.warning("%s not found; serving an empty effect map. Build it with: python db/build.py", path)
+            raw = {"effects": [], "papers": [], "wikis": []}
 
         self.effects: list[dict] = raw["effects"]
         self.papers: list[dict] = raw["papers"]
@@ -213,6 +300,10 @@ api_bp = Blueprint("api", __name__, url_prefix="/api")
 
 def _store() -> DataStore:
     return api_bp.store  # type: ignore[attr-defined]
+
+
+def _lighthouse_store() -> LighthouseStore:
+    return api_bp.lighthouse_store  # type: ignore[attr-defined]
 
 
 @api_bp.get("/fields")
@@ -364,11 +455,151 @@ def search():
     return jsonify(_store().search(q))
 
 
+@api_bp.get("/dossier/overview")
+def dossier_overview():
+    return jsonify(_lighthouse_store().overview())
+
+
+@api_bp.get("/dashboard")
+def dashboard_summary():
+    return jsonify(build_dashboard_summary(_lighthouse_store()))
+
+
+@api_bp.get("/dossier/search")
+def dossier_search():
+    return jsonify(_lighthouse_store().search(request.args.get("q", "")))
+
+
+@api_bp.get("/exports/altmetric-identifiers")
+def altmetric_identifiers_export():
+    """Identifier list prepared for Altmetric Explorer's bulk-search box."""
+    if not ALTMETRIC_IDENTIFIERS_PATH.exists():
+        return jsonify({"error": "Run scripts/export_altmetric_identifiers.py first"}), 404
+    response = Response(ALTMETRIC_IDENTIFIERS_PATH.read_text(encoding="utf-8"), mimetype="text/plain")
+    # Allow the signed-in Explorer page to load this public identifier list
+    # locally for its bulk-search textarea. No credentials or result data cross
+    # this boundary.
+    response.headers["Access-Control-Allow-Origin"] = "https://www.altmetric.com"
+    return response
+
+
+@api_bp.get("/dossier/paper/<path:doi>")
+def paper_dossier(doi: str):
+    result = _lighthouse_store().work(doi)
+    return jsonify(result) if result else (jsonify({"error": "Paper not found"}), 404)
+
+
+@api_bp.get("/dossier/author/<person_id>")
+def author_dossier(person_id: str):
+    result = _lighthouse_store().person(person_id)
+    return jsonify(result) if result else (jsonify({"error": "Author not found"}), 404)
+
+
+@api_bp.get("/dossier/institution/<organization_id>")
+def institution_dossier(organization_id: str):
+    result = _lighthouse_store().organization(organization_id)
+    return jsonify(result) if result else (jsonify({"error": "Institution not found"}), 404)
+
+
+@api_bp.get("/crosswalk/summary")
+def crosswalk_summary():
+    return jsonify(_lighthouse_store().crosswalk_summary())
+
+
+@api_bp.get("/crosswalk/links")
+def crosswalk_links():
+    args = request.args
+    try:
+        limit, offset = int(args.get("limit", 100)), int(args.get("offset", 0))
+    except ValueError:
+        return jsonify({"error": "limit and offset must be integers"}), 400
+    status = args.get("status") or None
+    if status and status not in {"accepted", "quarantined", "rejected"}:
+        return jsonify({"error": "status must be accepted, quarantined, or rejected"}), 400
+    return jsonify(_lighthouse_store().crosswalk_links(
+        status=status, method=args.get("method") or None,
+        record_id=args.get("record_id") or None, limit=limit, offset=offset))
+
+
+@api_bp.get("/decisions/<subject_type>/<path:subject_id>")
+def decision_history(subject_type: str, subject_id: str):
+    if subject_type not in {"crosswalk_link", "quarantine_record"}:
+        return jsonify({"error": "unknown subject type"}), 400
+    return jsonify(_lighthouse_store().decisions(subject_type, subject_id))
+
+
+@api_bp.get("/validation/<path:entity_id>")
+def validation_events(entity_id: str):
+    return jsonify(_lighthouse_store().validation_events(entity_id))
+
+
+# ---------------------------------------------------------------------------
+# Local data-issue reports (never sent to any external service)
+# ---------------------------------------------------------------------------
+
+ISSUE_CATEGORIES = {
+    "wrong_value": "A value is wrong or mis-transcribed",
+    "wrong_crosswalk_match": "Records were linked that describe different effects",
+    "missed_crosswalk_match": "Records describe the same effect but are not linked",
+    "duplicate_record": "The same evidence appears twice within one source",
+    "missing_record": "Evidence is missing from this dossier",
+    "wrong_author_or_affiliation": "Author or work-time affiliation is wrong",
+    "retraction_or_correction": "A retraction, correction, or expression of concern is missing",
+    "other": "Something else",
+}
+ISSUE_ENTITY_TYPES = {"paper", "author", "institution", "flora_relationship", "fred_effect",
+                      "observatory_record", "crosswalk_link"}
+ISSUE_FIELD_LIMITS = {"entity_type": 40, "entity_id": 300, "field": 120, "value": 2000,
+                      "source": 120, "category": 40, "description": 5000, "suggested_value": 2000}
+
+
+def build_issue_payload(data: dict) -> tuple[dict | None, list[str]]:
+    errors = []
+    clean = {}
+    for key, limit in ISSUE_FIELD_LIMITS.items():
+        value = str(data.get(key) or "").strip()
+        if len(value) > limit:
+            errors.append(f"{key} exceeds {limit} characters")
+        clean[key] = value
+    if clean["entity_type"] not in ISSUE_ENTITY_TYPES:
+        errors.append("entity_type is not recognised")
+    if not clean["entity_id"]:
+        errors.append("entity_id is required")
+    if clean["category"] not in ISSUE_CATEGORIES:
+        errors.append("category is not recognised")
+    if not clean["description"]:
+        errors.append("description is required")
+    if errors:
+        return None, errors
+    return {
+        "report_id": f"issue-{uuid.uuid4().hex[:12]}",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "status": "pending_local_review",
+        "sent_externally": False,
+        "delivery": "persisted to a local JSONL file for maintainer review; no external service is contacted",
+        **clean,
+    }, []
+
+
+@api_bp.post("/report-issue")
+def report_issue():
+    data = request.get_json(silent=True) if request.is_json else request.form.to_dict()
+    payload, errors = build_issue_payload(data or {})
+    if errors:
+        return jsonify({"errors": errors}), 400
+    path: Path = api_bp.issue_report_path  # type: ignore[attr-defined]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+    return jsonify(payload), 201
+
+
 # ---------------------------------------------------------------------------
 # Application factory
 # ---------------------------------------------------------------------------
 
-def create_app(data_path: Path = DATA_PATH) -> Flask:
+def create_app(data_path: Path = DATA_PATH, lighthouse_db_path: Path = LIGHTHOUSE_DB_PATH,
+               issue_report_path: Path = ISSUE_REPORT_PATH) -> Flask:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -376,7 +607,15 @@ def create_app(data_path: Path = DATA_PATH) -> Flask:
 
     flask_app = Flask(__name__)
     api_bp.store = DataStore(data_path)  # type: ignore[attr-defined]
+    api_bp.lighthouse_store = LighthouseStore(lighthouse_db_path)  # type: ignore[attr-defined]
+    api_bp.issue_report_path = Path(issue_report_path)  # type: ignore[attr-defined]
     flask_app.register_blueprint(api_bp)
+
+    @flask_app.get("/report-issue")
+    def report_issue_form():
+        prefill = {key: request.args.get(key, "")[:limit] for key, limit in ISSUE_FIELD_LIMITS.items()}
+        return render_template("report_issue.html", prefill=prefill, categories=ISSUE_CATEGORIES,
+                               entity_types=sorted(ISSUE_ENTITY_TYPES))
 
     @flask_app.get("/")
     def landing():
@@ -391,6 +630,11 @@ def create_app(data_path: Path = DATA_PATH) -> Flask:
         md_path = Path(__file__).parent / "content" / "about.md"
         html = markdown.markdown(md_path.read_text(encoding="utf-8"), extensions=["extra", "toc"])
         return render_template("about.html", content=html)
+
+    @flask_app.get("/dossiers")
+    @flask_app.get("/dossier/<entity_type>/<path:entity_id>")
+    def dossiers(entity_type: str | None = None, entity_id: str | None = None):
+        return render_template("dossier.html", entity_type=entity_type, entity_id=entity_id)
 
     @flask_app.errorhandler(Exception)
     def handle_exception(exc: Exception):

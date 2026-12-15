@@ -1,230 +1,154 @@
 'use strict';
 
-// ── THEME ──────────────────────────────────────────────────────────────────
-// Same storage key as the explorer and About page, so the choice is shared.
 const root = document.documentElement;
-let darkMode = root.getAttribute('data-theme') === 'dark';
+let darkMode = root.dataset.theme === 'dark';
 function applyTheme() {
-  root.setAttribute('data-theme', darkMode ? 'dark' : 'light');
-  try { localStorage.setItem('theme', darkMode ? 'dark' : 'light'); } catch (_) { /* private mode */ }
+  root.dataset.theme = darkMode ? 'dark' : 'light';
+  try { localStorage.setItem('theme', darkMode ? 'dark' : 'light'); } catch (_) {}
   document.getElementById('icon-sun').style.display = darkMode ? 'none' : 'block';
   document.getElementById('icon-moon').style.display = darkMode ? 'block' : 'none';
 }
 applyTheme();
 document.getElementById('theme-toggle').addEventListener('click', () => { darkMode = !darkMode; applyTheme(); });
 
-// ── HELPERS ────────────────────────────────────────────────────────────────
-function esc(v) {
-  return String(v ?? '').replace(/[&<>"']/g, ch => (
-    { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[ch]
-  ));
-}
-async function api(path) {
-  const r = await fetch(path);
-  if (!r.ok) throw new Error(`Request failed (${r.status}): ${path}`);
-  return r.json();
-}
-const fmt = n => Number(n).toLocaleString('en');
-const plural = (n, one, many = one + 's') => `${fmt(n)} ${n === 1 ? one : many}`;
+const fmt = n => Number(n || 0).toLocaleString('en');
+const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 
-// Links into the explorer; it reads these parameters on load.
-function exploreUrl({ field, discipline, cluster, effect } = {}) {
-  const p = new URLSearchParams();
-  if (field) p.set('field', field);
-  if (discipline) p.set('discipline', discipline);
-  if (cluster) p.set('cluster', cluster);
-  if (effect) p.set('effect', effect);
-  const qs = p.toString();
-  return '/explore' + (qs ? `?${qs}` : '');
+function normalizeDoi(value) {
+  let text = String(value || '').trim();
+  text = text.replace(/^doi\s*:\s*/i, '');
+  text = text.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '');
+  text = text.split(/[?#]/, 1)[0].trim();
+  text = text.replace(/[\s\]\[{}<>"']+$/g, '').replace(/[.,;:]+$/g, '');
+  if (!/^10\.\d{4,9}\/[\S]+$/i.test(text)) return null;
+  return text.toLowerCase();
 }
 
-// Same palette and assignment rule as the explorer's top level (fields in
-// alphabetical order), so a field keeps its colour on both pages.
-const DISC_COLORS = [
-  '#185FA5','#0F6E56','#7F77DD','#854F0B','#993556',
-  '#3B6D11','#BA7517','#5F5E5A','#D85A30','#534AB7',
-  '#A32D2D','#0C7A7A','#6B4C9A','#7A5C00','#1A6B3A',
-  '#8B4513','#2E4057','#6B6B00','#4A0E4E','#1B4F72','#784212'
-];
+function openDoi(raw) {
+  const doi = normalizeDoi(raw);
+  if (!doi) return false;
+  window.location.assign('/dossier/paper/' + encodeURIComponent(doi));
+  return true;
+}
 
-const KINDS = [
-  ['foundational', 'Foundational', 'var(--type-foundational)'],
-  ['replication', 'Replication', 'var(--type-replication)'],
-  ['reproduction', 'Reproduction', 'var(--type-reproduction)'],
-  ['meta_analysis', 'Meta-analysis', 'var(--type-meta)'],
-  ['critique', 'Critique', 'var(--type-critique)'],
-  ['other', 'Other', 'var(--type-other)'],
-];
-
-// ── OVERVIEW: numbers, fields, featured effects ───────────────────────────
-async function loadOverview() {
-  const fieldGrid = document.getElementById('field-grid');
-  const effectGrid = document.getElementById('effect-grid');
-  let data;
+const searchForm = document.getElementById('universal-search');
+const searchInput = document.getElementById('universal-q');
+const searchHelp = document.getElementById('search-help');
+searchForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const query = searchInput.value.trim();
+  if (!query) return;
+  if (openDoi(query)) return;
+  searchHelp.classList.remove('error');
+  searchHelp.textContent = 'Searching the connected records…';
   try {
-    data = await api('/api/overview');
-  } catch (err) {
-    console.error(err);
-    const msg = '<p class="load-error">Could not load data. Check your connection and try again.</p>';
-    fieldGrid.innerHTML = msg; effectGrid.innerHTML = msg;
-    fieldGrid.removeAttribute('aria-busy'); effectGrid.removeAttribute('aria-busy');
-    return;
+    const response = await fetch('/api/dossier/search?q=' + encodeURIComponent(query));
+    if (!response.ok) throw new Error('Search unavailable');
+    const data = await response.json();
+    if (data.exact_match?.doi) return openDoi(data.exact_match.doi);
+    if (data.works?.length) return openDoi(data.works[0].doi);
+    if (data.persons?.length) return window.location.assign('/dossier/author/' + encodeURIComponent(data.persons[0].person_id));
+    if (data.organizations?.length) return window.location.assign('/dossier/institution/' + encodeURIComponent(data.organizations[0].organization_id));
+    searchHelp.textContent = 'No connected record found yet. Try a complete DOI, title, person or institution.';
+    searchHelp.classList.add('error');
+  } catch (_) {
+    searchHelp.textContent = 'Search is temporarily unavailable. You can still open the evidence map.';
+    searchHelp.classList.add('error');
   }
+});
+document.querySelector('[data-demo-doi]').addEventListener('click', event => openDoi(event.currentTarget.dataset.demoDoi));
 
-  const t = data.totals;
-  document.querySelectorAll('[data-total]').forEach(el => {
-    const v = t[el.dataset.total];
-    if (v != null) el.textContent = fmt(v);
+const entityViews = {
+  effect: {
+    kicker: 'EFFECT VIEW · FACIAL FEEDBACK',
+    question: 'Across independent tests, under which conditions does the effect appear?',
+    explanation: 'Separate replication outcomes from study conditions, precision and independence. A mixed pattern is information—not a verdict to hide inside an average.',
+    links: [['Original paper','/dossier/paper/10.1037%2F0022-3514.54.5.768'],['Fritz Strack','/dossier/author/A5078574152'],['University of Mannheim','/dossier/institution/I177802217']],
+    metrics: [['2','linked reports'],['1 / 1','successful / failed'],['16','lab-level records'],['3','source systems']]
+  },
+  paper: {
+    kicker: 'PAPER VIEW · 10.1037/0022-3514.54.5.768',
+    question: 'Which claims in this paper have been tested again—and by which evidence?',
+    explanation: 'Paper-level evidence keeps bibliographic facts, authorship, citations, linked effects and integrity events separate. A paper may contain several claims with different evidence trails.',
+    links: [['Open paper dossier','/dossier/paper/10.1037%2F0022-3514.54.5.768'],['Effect view','#evidence'],['Correct this record','/report-issue?entity_type=paper&entity_id=10.1037%2F0022-3514.54.5.768']],
+    metrics: [['1988','publication year'],['3','resolved authors'],['2,221','OpenAlex citations'],['2','linked FLoRA reports']]
+  },
+  researcher: {
+    kicker: 'RESEARCHER VIEW · IMPORTED SCOPE',
+    question: 'Which parts of a researcher’s work have replication evidence—and where is coverage absent?',
+    explanation: 'This view describes the imported evidence portfolio, not a person’s quality or complete career. It shows coverage, roles and independence without ranking researchers.',
+    links: [['Open researcher dossier','/dossier/author/A5078574152'],['Original paper','/dossier/paper/10.1037%2F0022-3514.54.5.768'],['Work-time institution','/dossier/institution/I177802217']],
+    metrics: [['1','imported authored work'],['2','replication links'],['16','effect-level records'],['0','rejected records']]
+  },
+  institution: {
+    kicker: 'INSTITUTION VIEW · WORK-TIME AFFILIATIONS',
+    question: 'What evidence is connected to work produced at an institution—and how complete is that map?',
+    explanation: 'Affiliations are tied to works, not assigned permanently to people. The view exposes data coverage and collaboration opportunities; it is not an institutional league table.',
+    links: [['Open institution dossier','/dossier/institution/I177802217'],['Connected researcher','/dossier/author/A5078574152'],['Correct affiliation','/report-issue?entity_type=institution&entity_id=I177802217']],
+    metrics: [['1','work-time affiliated work'],['1','resolved person'],['2','replication links'],['16','linked lab records']]
+  },
+  field: {
+    kicker: 'FIELD VIEW · SOCIAL PSYCHOLOGY PATH',
+    question: 'Where is replication coverage dense, where is it thin, and what should be tested next?',
+    explanation: 'Field views aggregate comparable units and preserve denominators. They reveal blind spots, method concentrations and opportunities for coordinated replication.',
+    links: [['Open psychology map','/explore?field=Psychology'],['Browse all dossiers','/dossiers'],['See source coverage','#sources']],
+    metrics: [['1','original in this path'],['2','linked reports'],['16','lab records'],['5+','future evidence dimensions']]
+  }
+};
+
+function renderEntity(key) {
+  const view = entityViews[key];
+  document.getElementById('entity-kicker').textContent = view.kicker;
+  document.getElementById('entity-question').textContent = view.question;
+  document.getElementById('entity-explanation').textContent = view.explanation;
+  document.getElementById('entity-links').innerHTML = view.links.map(([label, href]) => `<a href="${esc(href)}">${esc(label)}</a>`).join('');
+  document.getElementById('entity-metrics').innerHTML = view.metrics.map(([value, label]) => `<div><b>${esc(value)}</b><span>${esc(label)}</span><em>Observed in imported scope</em></div>`).join('');
+}
+document.querySelectorAll('.entity-tab').forEach((tab, index, tabs) => {
+  tab.addEventListener('click', () => {
+    tabs.forEach(item => { item.classList.remove('active'); item.setAttribute('aria-selected','false'); });
+    tab.classList.add('active'); tab.setAttribute('aria-selected','true'); renderEntity(tab.dataset.entity);
   });
+  tab.addEventListener('keydown', event => {
+    if (!['ArrowLeft','ArrowRight'].includes(event.key)) return;
+    event.preventDefault();
+    const next = (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+    tabs[next].focus(); tabs[next].click();
+  });
+});
+renderEntity('effect');
 
-  // Fields
-  const alpha = data.fields.map(f => f.name).sort();
-  const maxEffects = Math.max(...data.fields.map(f => f.effect_count), 1);
-  fieldGrid.innerHTML = data.fields.map(f => {
-    const color = DISC_COLORS[alpha.indexOf(f.name) % DISC_COLORS.length];
-    const chips = f.disciplines.map(d => `
-      <a class="fc-chip" href="${esc(exploreUrl({ field: f.name, discipline: d.name }))}"
-         aria-label="${esc(`${d.name}: ${plural(d.effect_count, 'effect')}`)}">
-        ${esc(d.name)} <b>${fmt(d.effect_count)}</b>
-      </a>`).join('');
-    return `
-      <article class="field-card${f.disciplines.length > 4 ? ' wide' : ''}" style="--c:${color}">
-        <div class="fc-head">
-          <a class="fc-title" href="${esc(exploreUrl({ field: f.name }))}">${esc(f.name)}</a>
-          <span class="fc-count">${plural(f.effect_count, 'effect')}</span>
-        </div>
-        <div class="fc-bar" aria-hidden="true"><span style="width:${Math.max(4, (f.effect_count / maxEffects) * 100)}%"></span></div>
-        <div class="fc-discs">${chips}</div>
-      </article>`;
-  }).join('');
-  fieldGrid.removeAttribute('aria-busy');
-
-  // Featured effects
-  effectGrid.innerHTML = data.featured.map(e => {
-    const present = KINDS.filter(([k]) => e.kinds[k]);
-    const bar = present.map(([k, , c]) => `<span style="--c:${c};flex:${e.kinds[k]}"></span>`).join('');
-    const legend = present.map(([k, label, c]) =>
-      `<span><i style="--c:${c}"></i>${fmt(e.kinds[k])} ${esc(label.toLowerCase())}</span>`).join('');
-    return `
-      <a class="effect-card" href="${esc(exploreUrl({ field: e.field, discipline: e.discipline, cluster: e.cluster, effect: e.id }))}">
-        <span class="ec-where">${esc(e.discipline)} · ${esc(e.cluster)}</span>
-        <span class="ec-name">${esc(e.name)}</span>
-        <span class="ec-bar" aria-hidden="true">${bar}</span>
-        <span class="ec-kinds">${legend}</span>
-        <span class="ec-foot">See the evidence (${plural(e.papers, 'paper')})
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
-        </span>
-      </a>`;
-  }).join('');
-  effectGrid.removeAttribute('aria-busy');
-}
-loadOverview();
-
-// ── SEARCH (combobox) ──────────────────────────────────────────────────────
-const form = document.getElementById('hero-search');
-const input = document.getElementById('hero-q');
-const list = document.getElementById('hero-results');
-const hint = document.getElementById('hero-hint');
-const HINT = hint.textContent;
-let searchSeq = 0, searchTimer, options = [], active = -1, shownQuery = '';
-
-function closeList() {
-  list.classList.remove('open');
-  input.setAttribute('aria-expanded', 'false');
-  input.removeAttribute('aria-activedescendant');
-  active = -1;
-}
-function setActive(i) {
-  options.forEach(o => o.setAttribute('aria-selected', 'false'));
-  active = i;
-  if (i >= 0 && options[i]) {
-    options[i].setAttribute('aria-selected', 'true');
-    input.setAttribute('aria-activedescendant', options[i].id);
-    options[i].scrollIntoView({ block: 'nearest' });
-  } else input.removeAttribute('aria-activedescendant');
-}
-
-function renderResults(payload) {
-  const effects = payload.effects || [], clusters = payload.clusters || [];
-  if (!effects.length && !clusters.length) {
-    list.innerHTML = '<div class="hs-empty">No matching effects or tags</div>';
-  } else {
-    let html = '', n = 0;
-    if (effects.length) {
-      html += '<div class="hs-group" role="group" aria-label="Effects"><div class="hs-group-title" aria-hidden="true">Effects</div>';
-      html += effects.map(r => `
-        <a class="hs-opt" role="option" id="hs-opt-${n++}" aria-selected="false"
-           href="${esc(exploreUrl({ field: r.field, discipline: r.discipline, cluster: r.clusters?.[0], effect: r.id }))}">
-          <span class="hs-opt-main"><span class="hs-opt-name">${esc(r.name)}</span>
-          <span class="hs-opt-meta">${esc(r.discipline)}${r.clusters?.[0] ? ' · ' + esc(r.clusters[0]) : ''}</span></span>
-        </a>`).join('');
-      html += '</div>';
-    }
-    if (clusters.length) {
-      html += '<div class="hs-group" role="group" aria-label="Tags"><div class="hs-group-title" aria-hidden="true">Tags</div>';
-      html += clusters.map(c => `
-        <a class="hs-opt" role="option" id="hs-opt-${n++}" aria-selected="false"
-           href="${esc(exploreUrl({ field: c.field, discipline: c.discipline, cluster: c.name }))}">
-          <span class="hs-opt-main"><span class="hs-opt-name">${esc(c.name)}</span>
-          <span class="hs-opt-meta">${esc(c.discipline)} · ${plural(c.effect_count, 'effect')}</span></span>
-          <span class="hs-kind">Tag</span>
-        </a>`).join('');
-      html += '</div>';
-    }
-    list.innerHTML = html;
-  }
-  options = [...list.querySelectorAll('.hs-opt')];
-  active = -1;
-  list.classList.add('open');
-  input.setAttribute('aria-expanded', 'true');
-  hint.textContent = options.length
-    ? `${plural(options.length, 'result')}. Use the arrow keys and Enter to open one.`
-    : HINT;
-}
-
-async function runSearch(q) {
-  const seq = ++searchSeq;
+async function loadDashboard() {
   try {
-    const payload = await api(`/api/search?q=${encodeURIComponent(q)}`);
-    if (seq !== searchSeq) return false;     // a newer query is in flight
-    renderResults(payload);
-    shownQuery = q;
-    return true;
-  } catch (err) {
-    console.error(err);
-    if (seq !== searchSeq) return false;
-    list.innerHTML = '<div class="hs-empty">Search is unavailable right now</div>';
-    options = []; list.classList.add('open'); input.setAttribute('aria-expanded', 'true');
-    return false;
+    const response = await fetch('/api/dashboard');
+    if (!response.ok) throw new Error('Dashboard data unavailable');
+    const data = await response.json();
+    const portfolio = data.portfolio || {};
+    const alt = data.altmetric || {};
+    const values = {
+      works: portfolio.works,
+      relationships: portfolio.relationships,
+      effects: portfolio.effects,
+      altmetric: alt.tracked_outputs,
+      attention: alt.outputs_with_attention,
+      mentions: alt.total_mentions,
+    };
+    Object.entries(values).forEach(([key, value]) => {
+      if (value == null) return;
+      document.querySelectorAll(`[data-stat="${key}"]`).forEach(node => node.textContent = fmt(value));
+    });
+    if (alt.coverage_percent != null) document.querySelector('[data-stat="coverage"]').textContent = alt.coverage_percent + '%';
+    if (!alt.available) {
+      document.getElementById('top-outputs').innerHTML = '<li class="loading">Altmetric export is not loaded in this checkout; the rest of the dashboard remains observed.</li>';
+      return;
+    }
+    const totals = Object.entries(alt.source_totals || {}).filter(([,value]) => value > 0).sort((a,b) => b[1]-a[1]).slice(0,6);
+    const max = Math.max(...totals.map(([,value]) => value), 1);
+    document.getElementById('attention-bars').innerHTML = totals.map(([label,value]) => `<div class="coverage-bar"><span>${esc(label)}</span><div><i style="width:${Math.max(2,value/max*100)}%"></i></div><span>${fmt(value)}</span></div>`).join('');
+    document.getElementById('top-outputs').innerHTML = (alt.top_outputs || []).map(item => `<li><div><strong>${esc(item.title)}</strong><small>${esc(item.journal || item.doi)}</small></div><b>${fmt(item.score)}</b></li>`).join('');
+  } catch (error) {
+    console.error(error);
+    document.getElementById('top-outputs').innerHTML = '<li class="loading">Live portfolio summary could not be loaded.</li>';
   }
 }
-
-input.addEventListener('input', () => {
-  clearTimeout(searchTimer);
-  const q = input.value.trim();
-  if (q.length < 2) { ++searchSeq; closeList(); hint.textContent = HINT; return; }
-  searchTimer = setTimeout(() => runSearch(q), 220);
-});
-
-input.addEventListener('keydown', e => {
-  if (!list.classList.contains('open') || !options.length) {
-    if (e.key === 'Escape') closeList();
-    return;
-  }
-  if (e.key === 'ArrowDown') { e.preventDefault(); setActive((active + 1) % options.length); }
-  else if (e.key === 'ArrowUp') { e.preventDefault(); setActive(active <= 0 ? options.length - 1 : active - 1); }
-  else if (e.key === 'Escape') { e.preventDefault(); closeList(); }
-});
-
-// Enter / the Search button opens the highlighted result, or the first one.
-form.addEventListener('submit', async e => {
-  e.preventDefault();
-  const q = input.value.trim();
-  if (q.length < 2) { hint.textContent = 'Type at least two characters to search.'; input.focus(); return; }
-  // Results on screen may be for an earlier query if Enter came quickly.
-  if (!list.classList.contains('open') || shownQuery !== q) { clearTimeout(searchTimer); await runSearch(q); }
-  const target = options[active >= 0 ? active : 0];
-  if (target) location.href = target.href;
-});
-
-document.addEventListener('click', e => { if (!form.contains(e.target)) closeList(); });
+loadDashboard();

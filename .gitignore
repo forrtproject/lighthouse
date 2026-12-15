@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *.pyo
 .venv/
+*.egg-info/
 
 # Generated data
 /data/
@@ -10,3 +11,4 @@ __pycache__/
 # Dev / OS
 .DS_Store
 *.pid
+server-*.log
