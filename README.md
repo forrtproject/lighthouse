@@ -35,6 +35,7 @@ lighthouse/
 ├── db/
 │   ├── schema.sql          # The Lighthouse database (SQLite, 3NF), shared with the beta
 │   ├── build.py            # data/data.json → data/lighthouse.db (+ data quality report)
+│   ├── erase.py            # Remove an entry for compliance reasons, and keep it out of later builds
 │   └── test_db.py          # Schema constraint tests and a round trip against the current data
 ├── data/
 │   ├── data.json           # Intermediate import output (generated, don't edit manually)
@@ -43,6 +44,7 @@ lighthouse/
 │   └── about.md            # Content of the About page (edit this to update it)
 ├── templates/
 │   ├── landing.html        # Landing page at /  (search, fields, featured effects)
+│   ├── dashboard.html      # Initiative dashboard at /dashboard (evidence profile, source coverage)
 │   ├── index.html          # Map explorer at /explore (accepts ?field=&discipline=&cluster=&effect=)
 │   └── about.html          # About page wrapper (layout only)
 ├── static/
@@ -54,7 +56,8 @@ lighthouse/
 │   ├── fonts/              # woff2 files (SIL Open Font License)
 │   └── js/
 │       ├── app.js          # Explorer logic (visualization, navigation, search, deep links)
-│       └── landing.js      # Landing page (overview cards, search combobox)
+│       ├── landing.js      # Landing page (overview cards, search combobox)
+│       └── dashboard.js    # Dashboard (DOI search, live counts)
 └── FORRT_Lighthouse_Data.xlsx  # Source data (edit this, then run import_xlsx.py)
 ```
 

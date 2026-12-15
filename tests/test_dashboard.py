@@ -40,7 +40,7 @@ class DashboardTests(unittest.TestCase):
         self.assertFalse(summary["altmetric"]["available"])
         self.assertEqual(summary["altmetric"]["tracked_outputs"], 0)
 
-    def test_home_is_dashboard_and_preserves_explorer(self):
+    def test_home_dashboard_and_explorer_are_separate_pages(self):
         with tempfile.TemporaryDirectory() as directory:
             db = Path(directory) / "lighthouse.sqlite"
             init_db(db).close()
@@ -49,8 +49,12 @@ class DashboardTests(unittest.TestCase):
             client = app.test_client()
             home = client.get("/")
             self.assertEqual(home.status_code, 200)
-            self.assertIn(b"From one claim to the research system around it", home.data)
-            self.assertIn(b"Illustrative / simulated data", home.data)
+            self.assertIn(b'href="/dashboard"', home.data)
+            self.assertNotIn(b"simulated data", home.data)
+            dashboard = client.get("/dashboard")
+            self.assertEqual(dashboard.status_code, 200)
+            self.assertIn(b"From one claim to the research system around it", dashboard.data)
+            self.assertIn(b"Illustrative / simulated data", dashboard.data)
             self.assertEqual(client.get("/explore").status_code, 200)
 
 

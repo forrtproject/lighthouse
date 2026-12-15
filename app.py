@@ -621,6 +621,10 @@ def create_app(data_path: Path = DATA_PATH, lighthouse_db_path: Path = LIGHTHOUS
     def landing():
         return render_template("landing.html")
 
+    @flask_app.get("/dashboard")
+    def dashboard():
+        return render_template("dashboard.html")
+
     @flask_app.get("/explore")
     def index():
         return render_template("index.html")
