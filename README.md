@@ -90,7 +90,7 @@ This regenerates `data/data.json`. Then run `uv run python db/build.py` to rebui
 
 ### Retraction data
 
-The import flags retracted papers using the [Retraction Watch dataset](https://gitlab.com/crossref/retraction-watch-data). Only the columns the app needs are kept, in `data/retraction_watch.csv`, and that copy is reused for 7 days before it is downloaded again. Only notices of type "Retraction" count; corrections and expressions of concern do not.
+The import flags retracted papers using the [Retraction Watch dataset](https://gitlab.com/crossref/retraction-watch-data). Only the columns the app needs are kept, in `data/retraction_watch.csv`, and that copy is reused for 7 days before it is downloaded again. The site flags only retractions that were not reinstated; the database also stores corrections, expressions of concern and reinstatements.
 
 ```bash
 # download the latest retraction data now
@@ -100,6 +100,34 @@ uv run python import_xlsx.py --retractions-max-age-days 1
 ```
 
 If a refresh fails, the existing copy is used with a warning. With no copy at all the import stops with an error.
+
+### Ingesting open metadata
+
+The database can be enriched with authors, institutions, topics, citations and Wikipedia page views. This is optional and only happens when you run it; builds and deployments never fetch anything from these sources.
+
+```bash
+# every source, its licence and whether it may be used
+uv run python db/ingest.py list
+# how many requests a full run would send
+uv run python db/ingest.py plan
+# fetch everything that is allowed...
+uv run python db/ingest.py fetch all
+# ...or one source: openalex, crossref, datacite, ror or pageviews
+uv run python db/ingest.py fetch openalex
+# discard earlier answers and ask again
+uv run python db/ingest.py fetch openalex --refresh
+# load what was fetched, then restart the server
+uv run python db/build.py
+```
+
+Build the database once before the first fetch. If you fetch sources one by one, keep the order above, because later ones depend on what OpenAlex returned. An interrupted fetch continues where it stopped.
+
+| Variable | Use |
+|----------|-----|
+| `OPENALEX_API_KEY` | Free key from [OpenAlex](https://openalex.org/settings/api); without it the daily allowance is small |
+| `LIGHTHOUSE_CONTACT` | Project page or address sent with every request. Required for `pageviews`, optional elsewhere |
+
+Only sources marked open in `db/source_register.json` can be fetched. See [db/README.md](db/README.md#ingesting-other-sources) for how it works and [PERMISSION_REQUESTS.md](PERMISSION_REQUESTS.md) for sources that need permission first.
 
 ### Key columns in effects_review
 
